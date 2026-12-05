@@ -1,7 +1,7 @@
 import {createServer} from "node:http";
 import {readFile} from "node:fs/promises";
 import {report} from "./data.js";
-const files=new Map([["/",["index.html","text/html"]],["/app.js",["app.js","text/javascript"]],["/style.css",["style.css","text/css"]]]);
+const files=new Map([["/",["index.html","text/html"]],["/demo",["demo.html","text/html"]],["/app.js",["app.js","text/javascript"]],["/style.css",["style.css","text/css"]]]);
 const b58="123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 function address(s) {
   if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(s)) return false;
@@ -22,6 +22,7 @@ createServer(async (req,res) => {
     const url=new URL(req.url,"http://localhost");
     if(req.method!=="GET") return send(405,"{}");
     if(url.pathname==="/health") return send(200,JSON.stringify({status:"ok"}));
+    if(url.pathname==="/demo.vtt") return send(200,await readFile(new URL("./media/demo.vtt",import.meta.url)), "text/vtt");
     if(url.pathname==="/demo.mp4"){
       const media=await readFile(new URL("./media/demo.mp4",import.meta.url));
       res.writeHead(200,{"Content-Type":"video/mp4","Content-Length":media.length,"Cache-Control":"public, max-age=3600"});

@@ -1,6 +1,6 @@
 # Offset Wallet Risk
 
-[Open the app](https://offset-risk-production.up.railway.app) · [Watch the demo](https://offset-risk-production.up.railway.app/demo.mp4)
+[Open the app](https://offset-risk-production.up.railway.app) · [Watch the narrated demo with captions](https://offset-risk-production.up.railway.app/demo) · [Download MP4](https://offset-risk-production.up.railway.app/demo.mp4)
 
 A Solana holder pastes a public address to see which positions have a verified Phoenix hedge, which can only use a SOL proxy, and how much price exposure remained in a historical replay. Adjust the coverage, fee and funding assumptions to see their effect in dollars. The app uses paper positions throughout. A wallet signature or deposit is never required.
 
