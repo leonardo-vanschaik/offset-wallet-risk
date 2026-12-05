@@ -1,0 +1,10 @@
+*
+!package.json
+!data.js
+!risk.js
+!server.js
+!public
+!public/**
+!sample.json
+!media/
+!media/demo.mp4

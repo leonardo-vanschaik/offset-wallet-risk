@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#101817"><title>Offset | Wallet risk</title><link rel="stylesheet" href="/style.css"><script src="/app.js" type="module"></script></head>
+<body>
+<header><a class="brand" href="/" aria-label="Offset home"><i></i>Offset</a><span class="divider">/</span><span>Wallet risk</span><a class="method" href="#method">Methodology</a></header>
+<main>
+<section class="intro"><div><div class="eyebrow">SOLANA PORTFOLIO</div><h1>Risk replay</h1><p>See which positions a hedge could cover, and what risk would remain.</p></div>
+<form id="scan"><label for="wallet">Solana wallet</label><div class="field"><input id="wallet" autocomplete="off" spellcheck="false" placeholder="Paste a public address" required><button>Analyze</button></div><button class="link" type="button" id="example">Use example portfolio</button></form></section>
+<p id="status" role="status">Loading portfolio data...</p>
+<section class="grid" id="desk" hidden><article class="chart-card"><div class="heading"><div><div class="eyebrow">HISTORICAL REPLAY</div><h2>Portfolio change</h2></div><span id="period"></span></div>
+<div id="figures"></div><canvas id="plot" role="img" aria-label="Cumulative dollar change for held positions and paper hedge"></canvas><div class="key"><span class="dot mint"></span>With paper hedge <span class="dot silver"></span>Hold only</div></article>
+<aside><h2>Hedge settings</h2><label for="coverage">Target coverage <output id="fraction"></output></label><input id="coverage" type="range" min="0" max="100" step="5" value="50"><div class="ticks"><span>0%</span><span>100%</span></div>
+<label for="fee">Cost per trade (basis points)</label><input id="fee" type="number" min="0" max="100" step="1" value="10"><label for="carry">Daily funding paid by short (bps)</label><input id="carry" type="number" min="-100" max="100" step="1" value="0"><p>Adjustable cost assumptions. A negative funding cost pays the short.</p></aside></section>
+<section id="assets" hidden><div class="heading"><h2>Positions</h2><span id="scope"></span></div><div id="list"></div></section>
+<details id="method"><summary>How this replay works</summary><p>Quantities stay fixed at the selected wallet balance. The model tests today's holdings over an earlier period. It does not reconstruct your trades. Coverage excludes assets with missing data and existing derivative positions.</p><p>Direct hedges use spot USD as a proxy for the perp price. A SOL proxy uses 60 earlier daily returns to estimate beta. It qualifies when beta is positive and at most 3 and R squared is at least 0.35. The next 14 days test that fixed hedge size. The replay charges entry and exit costs and your daily funding assumption. Actual funding, market depth, basis, liquidation, and collateral requirements can change the result.</p></details>
+<footer><a href="https://www.coingecko.com/en/api" target="_blank" rel="noreferrer">Data provided by CoinGecko</a><span>Phoenix market directory</span><span>Paper trading</span><a href="/demo.mp4">Watch demo</a><a href="https://github.com/leonardo-vanschaik/offset-wallet-risk">Source code</a></footer>
+</main></body></html>

@@ -1,0 +1,42 @@
+import {createServer} from "node:http";
+import {readFile} from "node:fs/promises";
+import {report} from "./data.js";
+const files=new Map([["/",["index.html","text/html"]],["/app.js",["app.js","text/javascript"]],["/style.css",["style.css","text/css"]]]);
+const b58="123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+function address(s) {
+  if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(s)) return false;
+  let n=0n;
+  for (const c of s) n=n*58n+BigInt(b58.indexOf(c));
+  const bytes=n ? Math.ceil(n.toString(16).length/2) : 0;
+  return s.match(/^1*/)[0].length+bytes===32;
+}
+let budget=30, since=Date.now(), inflight=0;
+createServer(async (req,res) => {
+  res.setHeader("X-Content-Type-Options","nosniff");
+  res.setHeader("Referrer-Policy","no-referrer");
+  res.setHeader("Content-Security-Policy","default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
+  const send=(status,body,type="application/json")=>{
+    res.writeHead(status,{"Content-Type":type+"; charset=utf-8","Cache-Control":"no-store"});res.end(body);
+  };
+  try {
+    const url=new URL(req.url,"http://localhost");
+    if(req.method!=="GET") return send(405,"{}");
+    if(url.pathname==="/health") return send(200,JSON.stringify({status:"ok"}));
+    if(url.pathname==="/demo.mp4"){
+      const media=await readFile(new URL("./media/demo.mp4",import.meta.url));
+      res.writeHead(200,{"Content-Type":"video/mp4","Content-Length":media.length,"Cache-Control":"public, max-age=3600"});
+      return res.end(media);
+    }
+    if(files.has(url.pathname)){
+      const [name,type]=files.get(url.pathname);
+      return send(200,await readFile(new URL("./public/"+name,import.meta.url)),type);
+    }
+    if(url.pathname!=="/api/report") return send(404,"{}");
+    const owner=url.searchParams.get("wallet");
+    if(owner!==null && !address(owner)) return send(400,JSON.stringify({error:"Enter a valid Solana wallet address."}));
+    if(Date.now()-since>=60_000){since=Date.now();budget=30;}
+    if(budget<=0 || inflight>=5)return send(429,JSON.stringify({error:"Service is busy. Try again in one minute."}));
+    budget--;inflight++;
+    try{return send(200,JSON.stringify(await report(owner)));}finally{inflight--;}
+  }catch(e){return send(503,JSON.stringify({error:e.message}));}
+}).listen(Number(process.env.PORT||3373),"0.0.0.0");
