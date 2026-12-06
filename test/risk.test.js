@@ -438,11 +438,16 @@ test("combined order: holdings left unhedged today are named with a reason", () 
   assert.deepEqual(p.unhedged.map(u => [u.symbol, u.why]), [["W", "no attractive hedge"], ["N", "cannot be assessed"], ["S", "not analyzed"]]);
   assert.equal(p.uncovered, 1050);
   assert.equal(proposal([holding()], 0, RULES, BOOKS, NO_POSITIONS).unhedged[0].why, "coverage is 0%");
+  // A holding with no route at all (its proxy cannot be sized) is not called unattractive.
+  const unsized = {...holding(), symbol: "Q", proxy: null, proxyRejected: "No proxy hedge: beta -0.31."};
+  assert.equal(proposal([unsized], 1, RULES, BOOKS, NO_POSITIONS).unhedged[0].why, "no usable proxy");
+  assert.equal(proposal([{...unsized, proxyRejected: undefined}], 1, RULES, BOOKS, NO_POSITIONS).unhedged[0].why, "no hedge route");
 });
 
 test("proxy rejection: each reason states the actual cause and size", () => {
   // Negative or zero beta: a short would not offset the holding, whatever the size.
   assert.match(proxyProblem({ref: "SOL", beta: -0.4, full: -0.05, qty: 0, lot: 0.01, price: 140}, "today"), /beta -0\.40/);
+  assert.match(proxyProblem({ref: "SOL", beta: -0.4, full: -0.05, qty: 0, lot: 0.01, price: 140}, "today"), /today's fit with SOL/);
   assert.doesNotMatch(proxyProblem({ref: "SOL", beta: -0.4, full: -0.05, qty: 0, lot: 0.01, price: 140}, "today"), /lot/);
   // Positive beta but below one lot: the message gives the size in SOL and dollars.
   const small = proxyProblem({ref: "SOL", beta: 0.05, full: 0.0042, qty: 0, lot: 0.01, price: 140}, "today");

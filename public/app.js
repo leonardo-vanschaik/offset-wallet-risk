@@ -1,4 +1,4 @@
-import {decide, fillableCoverage, heldOut, lotCoverage, proposal, RULES, strategies, TEST} from "/risk.js";
+import {decide, fillableCoverage, heldOut, holdingCounts, holdingName, lotCoverage, proposal, readSettings, routeOf, RULES, settingsSearch, strategies, TEST} from "/risk.js";
 const $ = id => document.getElementById(id);
 const money = n => {
   if (!Number.isFinite(n)) return "n/a";
@@ -7,6 +7,9 @@ const money = n => {
 };
 const signed = n => (n > 0 ? "+" : "") + money(n);
 const qty = n => new Intl.NumberFormat("en-US", {maximumSignificantDigits: 6}).format(n);
+// An unrounded size, cut (not rounded) to two decimals past the lot, so it never reads above the rounded target.
+const cut = (n, lot) => new Intl.NumberFormat("en-US", {maximumFractionDigits: Math.min(20, Math.max(0, Math.round(-Math.log10(lot || 1))) + 2), roundingMode: "trunc"}).format(n);
+const costText = n => !Number.isFinite(n) ? "n/a" : n >= 0 ? money(n) : money(-n) + " earned";
 const paid = n => n >= 0 ? money(n) + " paid" : money(-n) + " received";
 const pct = n => Number.isFinite(n) ? Math.round(n * 100) + "%" : "n/a";
 // Lot rounding note, shown only when rounding down visibly shrinks the short.
@@ -22,33 +25,39 @@ const CLASSES = {
   skip: {tag: "Skipped", label: "Not analyzed"}
 };
 const LINES = [["none", "No hedge"], ["direct", "Direct only"], ["proxy", "Proxy only"], ["rule", "Rule-based choice"]];
-let report = null, request = 0, last = [null, null];
+let report = null, request = 0, last = [null, null], wallet = "", routes = null, changed = false;
 
 function settings() {
   const c = Number($("coverage").value) / 100, lim = Number($("limit").value);
   const valid = $("limit").value !== "" && $("limit").checkValidity();
-  return {c, rules: {...RULES, maxCostShare: (valid ? lim : 25) / 100}, valid};
+  return {c, rules: {...RULES, maxCostShare: (valid ? lim : 25) / 100}, valid, coverage: Math.round(c * 100), limit: valid ? lim : 25};
+}
+// Keep the wallet, coverage and cost limit in the address bar so a shared link shows the same view.
+function saveUrl() {
+  const s = settings();
+  history.replaceState(null, "", location.pathname + settingsSearch({wallet, coverage: s.coverage, limit: s.limit}));
 }
 const klass = h => h.reason?.startsWith("Not analyzed") ? "skip" : h.kind;
 const value = h => Number.isFinite(h.usd) ? h.usd : -1;
 const isDust = h => !h.path && h.kind !== "cash" && !(value(h) >= 1);
 
-async function load(wallet, push = true) {
+async function load(address, push = true) {
   const index = ++request;
   $("status").textContent = "Reading holdings, Phoenix markets, funding and dated prices...";
   try {
-    const res = await fetch("/api/report" + (wallet ? "?wallet=" + encodeURIComponent(wallet) : ""));
+    const res = await fetch("/api/report" + (address ? "?wallet=" + encodeURIComponent(address) : ""));
     const data = await res.json();
     if (index !== request) return;
     if (!res.ok) throw Error(data.error || "Report unavailable.");
-    report = data;
-    if (push) history.replaceState(null, "", wallet ? "?wallet=" + encodeURIComponent(wallet) : location.pathname);
+    report = data; wallet = address; routes = null; changed = false;
+    if (push) saveUrl();
     const source = data.source === "wallet" ? "Public wallet, read-only balances" : data.source === "snapshot" ? "Saved example from " + day(data.end) : "Example portfolio";
     $("status").textContent = source + ". Data read " + new Date(data.readAt).toLocaleString() + ".";
     $("banner").hidden = data.source === "wallet";
     $("banner").textContent = "Illustrative holdings: the quantities are made up to show each case. Prices, Phoenix markets, order books and funding are real" + (data.source === "snapshot" ? " as saved on " + day(data.end) + (data.note ? " (" + data.note + ")" : "") : "") + ".";
     for (const id of ["summary", "assets"]) $(id).hidden = false;
     $("desk").hidden = !data.holdings.some(h => h.path);
+    $("routeChanges").hidden = true;
     $("proposal").hidden = $("desk").hidden && !Object.keys(data.phoenix?.positions || {}).length;
     drawSummary(); drawRows(); render();
   } catch (e) {
@@ -58,6 +67,12 @@ async function load(wallet, push = true) {
 
 function drawSummary() {
   const groups = {};
+  const n = holdingCounts(report);
+  $("total").textContent = "Total " + money(n.total) + " at today's prices";
+  $("scope").textContent = n.inWallet + " tokens in this wallet" + (n.notReturned ? " (" + n.notReturned + " not returned by the data provider)" : "") + ": " +
+    n.checked + " checked against Phoenix markets and price history, " + n.noPrice + " with no CoinGecko price history" +
+    (n.notChecked ? ", " + n.notChecked + " not checked (only the " + n.maxAnalyzed + " largest priced holdings are checked)" : "") + "." +
+    (n.unpriced ? " The total leaves out " + n.unpriced + " without a reliable value." : "");
   for (const h of report.holdings) {
     const k = klass(h); groups[k] ??= {n: 0, usd: 0, unpriced: 0};
     groups[k].n++; if (Number.isFinite(h.usd)) groups[k].usd += h.usd; else groups[k].unpriced++;
@@ -65,10 +80,10 @@ function drawSummary() {
   $("classes").replaceChildren(...Object.keys(CLASSES).filter(k => groups[k]).map(k => {
     const box = node("div", null, "class-box k-" + k);
     box.append(node("span", CLASSES[k].tag, "badge k-" + k), node("strong", money(groups[k].usd)), node("span", groups[k].n + " " + (groups[k].n === 1 ? "holding" : "holdings") + " · " + CLASSES[k].label + (groups[k].unpriced ? " · " + groups[k].unpriced + " without a reliable value" : ""), "sub"));
+    // The route each holding gets at the current settings, filled in by render().
+    if (k === "direct" || k === "stock" || k === "proxy") { const r = node("span", "", "sub routes"); r.dataset.routes = k; box.append(r); }
     return box;
   }));
-  const missing = (report.count || 0) - (report.returned ?? report.holdings.length);
-  $("scope").textContent = report.count + " reported · " + report.holdings.length + " listed · " + report.analyzed + " classified" + (missing > 0 ? " · " + missing + " not returned by the API" : "");
   $("count").textContent = report.holdings.length + " holdings";
 }
 
@@ -84,10 +99,14 @@ function drawRows() {
 function row(h) {
   const k = klass(h), wrap = node("article", null, "holding");
   const top = node("div", null, "holding-top");
-  const name = node("div", null, "name");
-  name.append(node("strong", h.symbol), node("span", qty(h.units) + " " + h.symbol + (h.illustrative ? " · illustrative quantity" : ""), "sub"));
+  const name = node("div", null, "name"), label = holdingName(h), unknown = label.startsWith("Unknown token");
+  name.append(node("strong", label), node("span", qty(h.units) + " " + (unknown ? "units" : h.symbol) + (h.illustrative ? " · illustrative quantity" : ""), "sub"));
   const val = node("div", Number.isFinite(h.usd) ? money(h.usd) : "No reliable value", "value");
-  top.append(name, node("span", CLASSES[k].tag, "badge k-" + k), val);
+  const badges = node("div", null, "badges");
+  badges.append(node("span", CLASSES[k].tag, "badge k-" + k));
+  // The hedge chosen at the current settings, which can differ from the route class (see render()).
+  if (h.path) { const b = node("span", "", "badge route"); b.dataset.route = report.holdings.indexOf(h); badges.append(b); }
+  top.append(name, badges, val);
   wrap.append(top, node("p", h.reason, "reason"));
   if (h.path) {
     const v = node("p", "", "verdict"); v.dataset.verdict = report.holdings.indexOf(h); wrap.append(v);
@@ -135,8 +154,19 @@ function attribution(before, label, after) {
 
 // Proposed change: one order per Phoenix market, netted across holdings and existing Phoenix positions.
 const position = (q, sym) => q == null ? "Not read" : q === 0 ? "None" : (q < 0 ? "Short " : "Long ") + qty(Math.abs(q)) + " " + sym;
-function drawProposal(c, rules) {
-  const p = proposal(report.holdings, c, rules, report.books || {}, report.phoenix);
+const labelCells = (cells, table) => {
+  const labels = [...table.tHead.rows[0].cells].slice(1).map(c => c.textContent);
+  cells.forEach((td, i) => { td.dataset.label = labels[i]; });
+};
+// A main value with a second, quieter line.
+function twoLine(main, sub) { const td = node("td"); td.append(node("span", main), node("span", sub, "of")); return td; }
+function listNames(list, max = 6) {
+  const items = [...list].sort((a, b) => b.usd - a.usd);
+  const shown = items.slice(0, max).map(u => u.symbol + " " + money(u.usd) + " (" + u.why + ")");
+  const rest = items.slice(max);
+  return shown.join(", ") + (rest.length ? ", and " + rest.length + " more worth " + money(rest.reduce((a, u) => a + u.usd, 0)) : "");
+}
+function drawProposal(p, c) {
   const ph = report.phoenix;
   $("phoenixStatus").textContent = !p.known
     ? (p.error || "Phoenix positions were not read.") + " Existing positions are unknown, so the additional trade size is unknown and no order is priced. Only the gross target short per market is shown. Check your Phoenix account before you act."
@@ -145,53 +175,80 @@ function drawProposal(c, rules) {
     : "Existing Phoenix positions read from the public trader state (trader account 0, cross and isolated subaccounts). Resting orders are listed but not netted.";
   $("phoenixStatus").className = "sub" + (p.known ? "" : " flag block");
   $("proposalScope").textContent = Math.round(c * 100) + "% coverage";
-  const body = $("orders").tBodies[0];
-  const notes = [];
-  body.replaceChildren(...p.rows.map(r => {
+
+  // The answer first: orders, total cost, risk left, and what no order covers.
+  const t = p.totals, bluf = [];
+  const li = (text, cls) => bluf.push(node("li", text, cls));
+  if (!t.orders) li(p.known ? "No order proposed at this coverage and cost limit." : "No order is priced: the Phoenix position was not read.", "lead");
+  else if (t.fillable) li(t.orders + (t.orders === 1 ? " order" : " orders") + ". Total cost over " + TEST + " days: " + costText(t.total) + ". All fill on today's book.", "lead");
+  else li(t.orders + " orders. No total: today's book cannot fill the " + t.unfillable.join(" and ") + " order" + (t.unfillable.length > 1 ? "s" : "") + "." +
+    (t.fillableTotal || t.orders > t.unfillable.length ? " The orders that fill cost " + costText(t.fillableTotal) + "." : ""), "lead");
+  if (t.orders) li("Trading " + money(t.trade) + " (open " + money(t.open) + " now, close " + money(t.close) + " later, estimated on today's book). Funding " + paid(t.funding) + " at today's rate.");
+  if (t.riskLeft != null && t.riskBefore > 0) li("Risk remaining in the hedged holdings: " + money(t.riskLeft) + " of " + money(t.riskBefore) + " (one-sigma, " + TEST + " days).");
+  const small = p.rows.filter(r => r.tooSmall);
+  if (small.length) li("Too small to trade (under " + money(RULES.minOrderUsd) + "), not proposed: " + small.map(r => { const names = r.legs.map(l => l.symbol).filter(n => n !== r.symbol); return r.symbol + (names.length ? " (" + names.join(", ") + ")" : ""); }).join("; ") + ".");
+  li(p.unhedged.length ? "Left unhedged today: " + money(p.uncovered) + ". " + listNames(p.unhedged) + "." : "Left unhedged today: none outside the orders above.", p.unhedged.length ? "warn" : "");
+  $("bluf").replaceChildren(...bluf);
+
+  const table = $("orders"), body = table.tBodies[0], notes = [];
+  const shown = p.rows.filter(r => !r.tooSmall);
+  body.replaceChildren(...shown.map(r => {
     const tr = node("tr"); tr.append(node("th", r.symbol));
     const o = r.order;
-    const labels = [...$("orders").tHead.rows[0].cells].slice(1).map(c => c.textContent);
     const cells = [cell(position(r.current, r.symbol)),
       cell(r.unrelated ? "None. Not part of this hedge" : r.change == null ? "Unknown. Gross target: short " + qty(r.target) + " " + r.symbol
         : r.change === 0 ? "No change" : (r.change < 0 ? "Sell " : "Buy ") + qty(Math.abs(r.change)) + " " + r.symbol),
       cell(r.result == null ? "Not read" : position(r.result, r.symbol)),
-      cell(r.change == null ? "Not priced" : !o ? "None" : o.noBook ? "No book" : !o.fillable ? "Not fillable" : o.total >= 0 ? money(o.total) : money(-o.total) + " earned"),
-      cell(matchedText(r)), cell(riskText(r))];
+      cell(r.change == null ? "Not priced" : !o ? "None" : o.noBook ? "No book" : !o.fillable ? "Not fillable" : o.total == null ? "Close not fillable" : costText(o.total)),
+      matchedCell(r), riskCell(r)];
     // Phones show each market as a labeled block (see style.css), so every value stays visible.
-    cells.forEach((td, i) => { td.dataset.label = labels[i]; });
+    labelCells(cells, table);
     tr.append(...cells);
-    const li = node("li"); li.append(node("b", r.symbol + ". "));
+    const item = node("li"); item.append(node("b", r.symbol + ". "));
     const parts = [];
-    if (r.legs.length) parts.push("Sum of " + r.legs.map(l => l.symbol + " (" + (l.kind === "direct" ? "direct" : "proxy, beta " + l.beta.toFixed(2)) + ")").join(", ") + ": " + qty(r.want) + " " + r.symbol + ", rounded down to whole lots of " + r.lot + " gives a target short of " + qty(r.target) +
+    if (r.legs.length) parts.push("Sum of " + r.legs.map(l => l.symbol + " (" + (l.kind === "direct" ? "direct" : "proxy, beta " + l.beta.toFixed(2)) + ")").join(", ") + ": " + cut(r.want, r.lot) + " " + r.symbol + ", rounded down to whole lots of " + r.lot + " gives a target short of " + qty(r.target) +
       (r.cover > 0 && r.target < r.want * 0.995 ? ", which covers " + pct(r.cover) + " of the " + (r.legs.length === 1 ? "holding" : "holdings") + " after lot rounding" : "") + ".");
     if (r.note) parts.push(r.note);
-    if (o && o.fillable) parts.push((o.side === "sell" ? "Sell " : "Buy ") + qty(o.qty) + " at " + o.bps.toFixed(1) + " bps impact plus " + (o.fee * 100).toFixed(3) + "% taker fee: " + money(o.trade) + ". Funding over " + TEST + " days at today's rate: " + paid(o.funding ?? 0) + ".");
-    else if (o && !o.noBook) parts.push("Today's book cannot fill " + qty(o.qty) + " " + r.symbol + ". The largest size it fills is " + qty(o.maxQty) + (o.maxTrade != null ? ", for " + money(o.maxTrade) + " in fee and impact." : "."));
+    if (o && o.fillable) parts.push("Open: " + (o.side === "sell" ? "sell " : "buy ") + qty(o.qty) + " at " + o.bps.toFixed(1) + " bps impact plus " + (o.fee * 100).toFixed(3) + "% taker fee: " + money(o.trade) + "." +
+      (o.closeFillable ? " Close later (estimate on today's book): " + money(o.close) + "." : " Today's book cannot fill closing it later, so there is no total.") +
+      " Funding over " + TEST + " days at today's rate: " + paid(o.funding ?? 0) + ".");
+    else if (o && !o.noBook) parts.push("Today's book cannot fill " + qty(o.qty) + " " + r.symbol + ". The largest size it fills is " + qty(o.maxQty) + (o.maxTrade != null ? ", for " + money(o.maxTrade) + " in fee and impact to open." : "."));
     if (r.open && (r.open.sell || r.open.buy)) parts.push("Resting orders not netted: sell " + qty(r.open.sell) + ", buy " + qty(r.open.buy) + ". They can change the position.");
-    li.append(document.createTextNode(parts.join(" ")));
-    notes.push(li);
+    item.append(document.createTextNode(parts.join(" ")));
+    notes.push(item);
     return tr;
   }));
-  if (!p.rows.length) body.append((() => { const tr = node("tr"); const td = cell("No hedge is proposed at this coverage and cost limit."); td.colSpan = 7; tr.append(td); return tr; })());
+  if (!shown.length) body.append((() => { const tr = node("tr"); const td = cell(small.length ? "Every order is too small to trade. See the list above." : "No hedge is proposed at this coverage and cost limit."); td.colSpan = 7; td.className = "empty"; tr.append(td); return tr; })());
+  // Total row: the same totals as the summary above, under the cost and risk columns.
+  const foot = table.tFoot;
+  foot.replaceChildren();
+  if (t.orders) {
+    const tr = node("tr"); tr.append(node("th", "Total"));
+    const cells = [cell(""), cell(t.orders + (t.orders === 1 ? " order" : " orders")), cell(""),
+      cell(t.total != null ? costText(t.total) : "No total: " + t.unfillable.join(", ") + " not fillable"), cell(""),
+      cell(t.riskLeft != null ? money(t.riskLeft) + " of " + money(t.riskBefore) : "Unknown")];
+    labelCells(cells, table);
+    tr.append(...cells); foot.append(tr);
+  }
+  $("basisNote").hidden = !shown.some(r => r.basisUnmeasured && !r.unrelated);
   $("orderNotes").replaceChildren(...notes);
   $("proposalText").textContent = "Each order is priced once against today's Phoenix book, so holdings that share a market share its depth. " +
+    "Cost is the taker fee plus price impact to open the order now and to close it later (both on today's book), plus " + TEST + "-day funding at today's rate. Each holding row below prices its own hedge alone and shows its share of this cost. " +
     "Exposure matched is the dollar size of the resulting short at the book mid, against the beta-matched holding value. Matching that value does not remove all risk. " +
     "Risk remaining is the one-sigma " + TEST + "-day price risk left after the resulting short, summed per holding (an upper bound). A proxy keeps residual risk from its fit R², so it stays above zero at full coverage. " +
-    "A direct contract keeps only the uncovered share; its basis risk (Phoenix mark versus spot) is not measured. " +
-    "Not covered by any order: " + money(p.uncovered) + " (holdings with no attractive hedge, no data, or no route). Cash is excluded. " +
-    "The rows per holding below explain each choice. No order is placed.";
+    "Left unhedged today uses today's prices. Cash is excluded. No order is placed.";
 }
 
-function matchedText(r) {
-  if (r.unrelated) return "Not part of this hedge";
-  if (r.matched == null) return "Unknown, position not read. The gross target matches " + money(r.targetMatched) + " of " + money(r.exposure);
-  return money(r.matched) + " of " + money(r.exposure) + " beta-matched";
+function matchedCell(r) {
+  if (r.unrelated) return cell("Not part of this hedge");
+  if (r.matched == null) return twoLine("Unknown", "position not read; gross target " + money(r.targetMatched) + " of " + money(r.exposure));
+  return twoLine(money(r.matched), "of " + money(r.exposure) + " beta-matched");
 }
-function riskText(r) {
-  if (r.unrelated) return "Not part of this hedge";
-  const basis = r.basisUnmeasured ? ". Direct: basis risk not measured" : "";
-  if (r.riskLeft == null) return "Unknown, position not read. At the gross target: " + money(r.targetRiskLeft) + " of " + money(r.riskBefore) + basis;
-  return money(r.riskLeft) + " of " + money(r.riskBefore) + basis;
+function riskCell(r) {
+  if (r.unrelated) return cell("Not part of this hedge");
+  const mark = r.basisUnmeasured ? " *" : "";
+  if (r.riskLeft == null) return twoLine("Unknown", "at the gross target " + money(r.targetRiskLeft) + " of " + money(r.riskBefore) + mark);
+  return twoLine(money(r.riskLeft) + mark, "of " + money(r.riskBefore));
 }
 
 function compare(h, c, rules) {
@@ -210,7 +267,7 @@ function compare(h, c, rules) {
   const NO_FILL = "Not fillable";
   const held = (k, fn) => H[k].fillable ? fn(H[k]) : NO_FILL;
   const now = (k, fn) => !today.options[k] ? "n/a" : today.options[k].cost.fillable ? fn(today.options[k]) : NO_FILL;
-  const na = kind => kind === "direct" ? (h.kind === "proxy" ? "No verified market" : "n/a") : "n/a";
+  const na = kind => kind === "direct" ? (h.kind === "proxy" ? "No verified market" : "n/a") : h.proxyRejected ? "None, see note" : "n/a";
   const line = (label, fnNone, fn) => {
     const tr = node("tr"); tr.append(node("th", label));
     tr.append(cell(fnNone));
@@ -238,6 +295,7 @@ function compare(h, c, rules) {
   t.append(body);
   const scroll = node("div", null, "table-wrap"); scroll.append(t);
   const wrap = node("div"); wrap.append(note, scroll);
+  if (h.proxyRejected) wrap.append(node("p", "Proxy: " + h.proxyRejected.replace(/^No proxy hedge: /, ""), "sub table-note"));
   return wrap;
 }
 
@@ -245,41 +303,91 @@ function render() {
   if (!report) return;
   const {c, rules, valid} = settings();
   $("fraction").textContent = Math.round(c * 100) + "%";
-  if (!valid) { $("windowText").textContent = "Enter a cost limit from 1 to 100."; return; }
+  $("settingsError").hidden = valid;
+  if (!valid) { $("settingsError").textContent = "Enter a cost limit from 1 to 100."; return; }
+  const p = proposal(report.holdings, c, rules, report.books || {}, report.phoenix);
+  // Where each holding's hedge sits in the combined order.
+  const inOrder = new Map();
+  for (const r of p.rows) for (const l of r.legs) inOrder.set(l.index, {r, l});
+  const now = new Map(), counts = {};
   for (const el of document.querySelectorAll("[data-verdict]")) {
-    const h = report.holdings[Number(el.dataset.verdict)];
-    const d = decide(h, c, rules, "today");
-    const leg = (d.choice === "direct" || d.choice === "proxy") ? h[d.choice].today : null;
-    const cut = leg ? rounded(c * lotCoverage(leg), lotCoverage(leg)) : "";
-    el.textContent = "Today: " + d.text + (cut ? " The short " + cut + "." : "") + (leg ? " Netted into the " + leg.instrument + " order under Proposed change." : "");
-    el.className = "verdict " + (d.choice === "direct" || d.choice === "proxy" ? "go" : "stop");
+    const i = Number(el.dataset.verdict), h = report.holdings[i];
+    const d = decide(h, c, rules, "today"), route = routeOf(h, d, rules);
+    const leg = route.route !== "none" ? h[route.route].today : null;
+    const share = leg ? rounded(c * lotCoverage(leg), lotCoverage(leg)) : "";
+    const hit = inOrder.get(i);
+    let text = "Today: " + d.text + (share ? " The short " + share + "." : "");
+    let lead = d.choice === null && c > 0 ? "No hedge route." : route.route === "none" ? "Not attractive." : route.partial ? "Partial hedge: removes " + pct(route.share) + " of its risk." : "Worth considering.";
+    let cls = route.route === "none" ? "stop" : route.partial ? "partial" : "go";
+    if (hit) {
+      const {r, l} = hit, others = r.legs.length - 1;
+      if (r.tooSmall) { lead = "Too small to trade."; cls = "small"; text += " The " + r.symbol + " order would be worth under " + money(rules.minOrderUsd) + ", so it is not proposed."; }
+      else {
+        text += " This prices the hedge alone: open, close and " + TEST + "-day funding.";
+        if (r.order?.total != null) text += " In the " + r.symbol + " order under Proposed change" + (others ? ", which " + (others === 1 ? "shares one book with 1 other holding" : "shares one book with " + others + " other holdings") + " and rounds to whole lots, its share is about " : ", rounded to whole lots, the cost is ") + costText(l.cost) + ".";
+        else if (r.order) text += " The combined " + r.symbol + " order cannot be filled on today's book.";
+        else if (r.change == null) text += " The " + r.symbol + " order size is unknown because the Phoenix position was not read.";
+        else if (r.change === 0 && r.target > 0) text += " An existing " + r.symbol + " short already covers it, so no order is proposed.";
+        else if (r.target === 0) text += " The combined " + r.symbol + " size is below one Phoenix lot, so no order is proposed.";
+      }
+    }
+    el.replaceChildren(node("b", lead + " "), document.createTextNode(text));
+    el.className = "verdict " + cls;
+    const badge = document.querySelector('[data-route="' + i + '"]');
+    if (badge) {
+      badge.textContent = route.route === "none" ? "No hedge" : route.label.replace("Hedged", "Hedge") + (route.partial && !hit?.r.tooSmall ? ", partial" : "");
+      badge.className = "badge route r-" + (hit?.r.tooSmall ? "none" : route.route) + (route.differs ? " differs" : "");
+    }
+    now.set(i, route.route === "none" ? "no hedge" : route.route === "direct" ? "direct" : "via " + leg.instrument + " proxy");
+    const k = klass(h); counts[k] ??= {direct: 0, proxy: 0, none: 0};
+    counts[k][route.route]++;
   }
+  // Route counts per class card, so a direct market hedged by proxy does not read as hedged directly.
+  for (const el of document.querySelectorAll("[data-routes]")) {
+    const n = counts[el.dataset.routes] || {direct: 0, proxy: 0, none: 0};
+    const parts = [n.direct && n.direct + " hedged directly", n.proxy && n.proxy + " via a proxy", n.none && n.none + " not hedged"].filter(Boolean);
+    el.textContent = parts.length ? "At " + Math.round(c * 100) + "%: " + parts.join(", ") : "";
+  }
+  // After a settings change, name every holding whose route changed.
+  if (routes && changed) {
+    const diff = [...now].filter(([i, v]) => routes.has(i) && routes.get(i) !== v).map(([i, v]) => holdingName(report.holdings[i]) + " now " + v + " (was " + routes.get(i) + ")");
+    $("routeChanges").hidden = !diff.length;
+    $("routeChanges").textContent = diff.length ? "Route changed: " + diff.join("; ") + "." : "";
+  }
+  routes = now; changed = false;
   for (const el of document.querySelectorAll("[data-compare]")) {
     const h = report.holdings[Number(el.dataset.compare)];
     el.replaceChildren(compare(h, c, rules));
   }
-  if (!$("proposal").hidden) drawProposal(c, rules);
-  if ($("desk").hidden) return;
-  $("fitDates").textContent = day(report.fit.start) + " to " + day(report.fit.end);
+  if (!$("proposal").hidden) drawProposal(p, c);
+  if ($("desk").hidden) return markScroll();
+  const fitEnd = day(report.fit.end);
+  $("fitDates").textContent = day(report.fit.start) + " to " + fitEnd;
   $("testDates").textContent = day(report.test.start) + " to " + day(report.test.end);
-  $("windowText").textContent = "Hedge sizes are fixed on " + day(report.fit.end) + " from the fit window. The chart shows only the held-out days, which no fit used.";
+  $("windowText").textContent = "Hedge sizes are fixed on " + fitEnd + " from the fit window. The chart shows only the held-out days, which no fit used. " +
+    "Each choice here uses only data known on " + fitEnd + ", so it can differ from today's proposed change above.";
   const plans = strategies(report.holdings, c, rules, report.books || {});
   const ev = report.event;
   $("eventHead").textContent = ev ? "SOL " + (ev.change * 100).toFixed(1) + "% day" : "Event day";
-  const body = $("strategies").tBodies[0]; body.replaceChildren();
-  for (const p of plans) {
-    const tr = node("tr"); tr.append(node("th", p.label));
-    tr.append(cell(signed(p.end)), cell(money(p.rms)), cell(money(p.worst)), cell(ev ? signed(p.daily[ev.index - 1]) : "n/a"),
-      cell(money(p.trade)), cell(paid(p.funding)), cell(money(p.open + p.unassessed)));
+  $("leftHead").textContent = "Left unhedged, at " + fitEnd + " prices";
+  const table = $("strategies"), body = table.tBodies[0]; body.replaceChildren();
+  for (const s of plans) {
+    const tr = node("tr"); tr.append(node("th", s.label));
+    const cells = [cell(signed(s.end)), cell(money(s.rms)), cell(money(s.worst)), cell(ev ? signed(s.daily[ev.index - 1]) : "n/a"),
+      cell(money(s.trade)), cell(paid(s.funding)), cell(money(s.open + s.unassessed))];
+    labelCells(cells, table);
+    tr.append(...cells);
     body.append(tr);
   }
   $("eventText").textContent = (ev ? "Largest SOL move in the test window: " + day(ev.from) + " to " + day(ev.to) + " UTC closes, " + (ev.change * 100).toFixed(1) + "% (CoinGecko daily prices). " : "") +
-    "Left unhedged is the holding value not covered by a placed hedge: the uncovered share of each hedged holding (100% minus coverage), holdings with no hedge or a hedge the book cannot fill, and holdings that cannot be assessed. " +
+    "Left unhedged here is the holding value at " + fitEnd + " prices not covered by a placed hedge: the uncovered share of each hedged holding (100% minus coverage), holdings with no hedge or a hedge the book cannot fill, and holdings that cannot be assessed. " +
+    "It is a test of the rule on past days. For what to trade now, use Left unhedged today under Proposed change, which uses today's prices and today's choices. " +
     "A proxy hedge covers its beta-matched value but removes only part of the risk. Typical daily swing is the root mean square of daily dollar changes. " +
     "Legs on the same Phoenix market are summed into one order, rounded down to whole lots and priced once. " +
     "Fill and trading cost use today's Phoenix order book, not the book on those dates, because historical books are not available.";
   last = [plans, ev];
   draw(plans, ev);
+  markScroll();
 }
 
 function css(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
@@ -290,7 +398,7 @@ function draw(plans, ev) {
   cv.width = w * r; cv.height = h * r;
   const ctx = cv.getContext("2d"); ctx.scale(r, r);
   const vals = plans.flatMap(p => p.path), min = Math.min(0, ...vals), max = Math.max(0, ...vals);
-  const left = 8, right = w - 84, top = 18, bottom = h - 22, n = plans[0].path.length;
+  const left = 8, right = w - 84, top = 34, bottom = h - 22, n = plans[0].path.length;
   const x = i => left + i / (n - 1) * (right - left), y = v => bottom - (v - min) / (max - min || 1) * (bottom - top);
   ctx.font = "11px ui-monospace, monospace"; ctx.fillStyle = css("--soft"); ctx.strokeStyle = css("--line"); ctx.lineWidth = 1;
   const ticks = [];
@@ -305,7 +413,7 @@ function draw(plans, ev) {
   if (ev) {
     ctx.save(); ctx.setLineDash([3, 3]); ctx.strokeStyle = css("--warn");
     ctx.beginPath(); ctx.moveTo(x(ev.index), top); ctx.lineTo(x(ev.index), bottom); ctx.stroke(); ctx.restore();
-    ctx.fillStyle = css("--warn"); const t = "SOL " + (ev.change * 100).toFixed(1) + "%"; ctx.fillText(t, Math.max(left, x(ev.index) - ctx.measureText(t).width - 4), top + 10);
+    ctx.fillStyle = css("--warn"); const t = "SOL " + (ev.change * 100).toFixed(1) + "%"; ctx.fillText(t, Math.max(left, Math.min(right - ctx.measureText(t).width, x(ev.index) - ctx.measureText(t).width / 2)), 26);
   }
   const styles = {none: [css("--soft"), [], 1.6], direct: [css("--direct"), [6, 3], 2], proxy: [css("--proxy"), [2, 3], 2], rule: [css("--mint"), [], 2.8]};
   for (const p of plans) {
@@ -336,9 +444,15 @@ $("scan").addEventListener("submit", e => {
   $("formError").hidden = true; load(v);
 });
 $("example").addEventListener("click", () => { $("wallet").value = ""; $("formError").hidden = true; load(""); });
-for (const id of ["coverage", "limit"]) $(id).addEventListener("input", render);
+for (const id of ["coverage", "limit"]) $(id).addEventListener("input", () => { changed = true; render(); if (report && settings().valid) saveUrl(); });
 new ResizeObserver(() => draw(...last)).observe($("plot"));
-addEventListener("resize", () => draw(...last));
+addEventListener("resize", () => { draw(...last); markScroll(); });
+// Mark tables wider than their box, so the scroll cue in style.css shows only where columns are hidden.
+function markScroll() { for (const w of document.querySelectorAll(".table-wrap")) w.classList.toggle("scrolls", w.scrollWidth > w.clientWidth + 1); }
+document.addEventListener("toggle", markScroll, true);
 const initial = new URLSearchParams(location.search).get("wallet") || "";
+const saved = readSettings(location.search);
+if (saved.coverage != null) $("coverage").value = String(saved.coverage);
+if (saved.limit != null) $("limit").value = String(saved.limit);
 $("wallet").value = initial;
 load(initial, false);

@@ -10,28 +10,29 @@
 <p id="status" role="status">Loading portfolio data...</p>
 <p id="banner" class="banner" hidden></p>
 
-<section id="summary" class="card" hidden><div class="heading"><div><div class="eyebrow">WHAT YOU HOLD</div><h2>Coverage by route</h2></div><span id="scope"></span></div><div id="classes" class="classes"></div><p class="attr">Wallet balances, mints and values: <a href="https://www.coingecko.com/en/api" target="_blank" rel="noreferrer">Powered by CoinGecko API</a>.</p></section>
+<section id="summary" class="card" hidden><div class="heading"><div><div class="eyebrow">WHAT YOU HOLD</div><h2>Coverage by route</h2></div><p id="total" class="total"></p></div><p id="scope" class="sub scope"></p><div id="classes" class="classes"></div><p class="attr">Wallet balances, mints and values: <a href="https://www.coingecko.com/en/api" target="_blank" rel="noreferrer">Powered by CoinGecko API</a>.</p></section>
 
-<section class="grid" id="desk" hidden>
-<aside class="card"><h2>Hedge settings</h2>
-<div><label for="coverage">Target coverage <output id="fraction"></output></label><input id="coverage" type="range" min="0" max="100" step="5" value="100"><div class="ticks"><span>0%</span><span>100%</span></div></div>
-<div><label for="limit">Maximum cost as a share of risk removed (%)</label><input id="limit" type="number" min="1" max="100" step="1" value="25"></div>
-<p>A hedge is called unattractive when its expected cost over 14 days is above this share of the one-sigma 14-day risk it removes, when the Phoenix book cannot fill it, or when a proxy correlates weakly (fit R² below 0.35, or walk-forward windows that removed a median of less than 30% of squared daily moves). A proxy with fewer than two walk-forward windows is rejected for insufficient held-out evidence. When both routes pass, the one with the higher score wins: risk removed minus cost divided by this share. Costs use the live Phoenix fee and today's order book. Funding uses actual hourly Phoenix rates. These thresholds were frozen on 6 December 2026 and are provisional: some were set while looking at this example.</p></aside>
-<article class="card"><div class="heading"><div><div class="eyebrow">HELD-OUT TEST</div><h2>Wallet result on unseen days</h2></div></div>
+<section id="proposal" class="card" hidden><div class="heading"><div><div class="eyebrow">PROPOSED CHANGE</div><h2>What to trade today</h2></div><span id="proposalScope"></span></div>
+<div class="settings"><div><label for="coverage">Target coverage <output id="fraction"></output></label><input id="coverage" type="range" min="0" max="100" step="5" value="100"><div class="ticks"><span>0%</span><span>100%</span></div></div>
+<div><label for="limit">Maximum cost as a share of risk removed (%)</label><input id="limit" type="number" min="1" max="100" step="1" value="25"></div></div>
+<p id="settingsError" class="error" role="alert" hidden></p>
+<p id="routeChanges" class="changes" role="status" hidden></p>
+<ul id="bluf" class="bluf"></ul>
+<p class="sub" id="phoenixStatus"></p>
+<div class="table-wrap"><table id="orders"><caption class="sr">Proposed change per Phoenix market, netted across holdings and existing positions</caption><thead><tr><th scope="col">Market</th><th scope="col">Current position</th><th scope="col">Change</th><th scope="col">Resulting position</th><th scope="col">Cost: open, close, 14-day funding</th><th scope="col">Exposure matched</th><th scope="col">Risk remaining, 14-day one-sigma</th></tr></thead><tbody></tbody><tfoot></tfoot></table></div>
+<p id="basisNote" class="sub" hidden>* Direct contract: basis risk (Phoenix mark versus spot price) is not measured.</p>
+<ul id="orderNotes" class="order-notes"></ul>
+<p class="sub" id="proposalText"></p>
+<details class="rule"><summary>How the rule decides</summary><p>A hedge is called unattractive when its expected cost over 14 days is above the maximum share of the one-sigma 14-day risk it removes, when the Phoenix book cannot fill it, or when a proxy correlates weakly (fit R² below 0.35, or walk-forward windows that removed a median of less than 30% of squared daily moves). A proxy with fewer than two walk-forward windows is rejected for insufficient held-out evidence. When both routes pass, the one with the higher score wins: risk removed minus cost divided by the maximum share. Costs use the live Phoenix fee and today's order book. Funding uses actual hourly Phoenix rates. An order worth less than $1 is listed as too small to trade. These thresholds were frozen on 6 December 2026 and are provisional: some were set while looking at this example.</p></details>
+<p class="attr">Holding values behind the exposure: <a href="https://www.coingecko.com" target="_blank" rel="noreferrer">Price data by CoinGecko</a>. Positions, order books, fees and funding: Phoenix public API.</p></section>
+
+<article id="desk" class="card" hidden><div class="heading"><div><div class="eyebrow">HELD-OUT TEST</div><h2>How the same rule did on unseen days</h2></div></div>
 <div class="timeline" aria-hidden="true"><div class="seg fit"><span>Fit</span><b id="fitDates"></b></div><div class="seg test"><span>Held-out test</span><b id="testDates"></b></div></div>
 <p class="sub" id="windowText"></p>
 <canvas id="plot" role="img" aria-label="Cumulative dollar change in the held-out window for each strategy"></canvas>
 <div class="key" id="key"></div><p class="attr">Spot prices in the chart: <a href="https://www.coingecko.com" target="_blank" rel="noreferrer">Price data by CoinGecko</a>. Hedge legs use Phoenix daily marks and funding.</p>
-<div class="table-wrap"><table id="strategies"><caption class="sr">Wallet strategies over the held-out window</caption><thead><tr><th scope="col">Strategy</th><th scope="col">14-day change</th><th scope="col">Typical daily swing</th><th scope="col">Worst day</th><th scope="col" id="eventHead">Event day</th><th scope="col">Trading cost</th><th scope="col">Funding</th><th scope="col">Left unhedged</th></tr></thead><tbody></tbody></table></div>
+<div class="table-wrap"><table id="strategies"><caption class="sr">Wallet strategies over the held-out window</caption><thead><tr><th scope="col">Strategy</th><th scope="col">14-day change</th><th scope="col">Typical daily swing</th><th scope="col">Worst day</th><th scope="col" id="eventHead">Event day</th><th scope="col">Trading cost</th><th scope="col">Funding</th><th scope="col" id="leftHead">Left unhedged</th></tr></thead><tbody></tbody></table></div>
 <p class="sub" id="eventText"></p><p class="attr">Spot prices and the SOL event day: <a href="https://www.coingecko.com" target="_blank" rel="noreferrer">Data provided by CoinGecko</a>. Hedge marks, funding and order books: Phoenix public API.</p></article>
-</section>
-
-<section id="proposal" class="card" hidden><div class="heading"><div><div class="eyebrow">PROPOSED CHANGE</div><h2>One order per Phoenix market</h2></div><span id="proposalScope"></span></div>
-<p class="sub" id="phoenixStatus"></p>
-<div class="table-wrap"><table id="orders"><caption class="sr">Proposed change per Phoenix market, netted across holdings and existing positions</caption><thead><tr><th scope="col">Market</th><th scope="col">Current position</th><th scope="col">Change</th><th scope="col">Resulting position</th><th scope="col">Cost, trade and 14-day funding</th><th scope="col">Exposure matched</th><th scope="col">Risk remaining, 14-day one-sigma</th></tr></thead><tbody></tbody></table></div>
-<ul id="orderNotes" class="order-notes"></ul>
-<p class="sub" id="proposalText"></p>
-<p class="attr">Holding values behind the exposure: <a href="https://www.coingecko.com" target="_blank" rel="noreferrer">Price data by CoinGecko</a>. Positions, order books, fees and funding: Phoenix public API.</p></section>
 
 <section id="assets" class="card" hidden><div class="heading"><div><div class="eyebrow">EVERY HOLDING</div><h2>Holdings by value</h2></div><span id="count"></span></div><p class="attr">Balances, prices and coin IDs: <a href="https://www.coingecko.com" target="_blank" rel="noreferrer">Data provided by CoinGecko</a>.</p><div id="list"></div><details id="dust" hidden><summary id="dustLabel"></summary><div id="dustList"></div></details></section>
 

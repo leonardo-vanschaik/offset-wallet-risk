@@ -137,11 +137,12 @@ const usd = n => (n < 0 ? "-$" : "$") + Math.abs(n).toLocaleString("en-US", Math
 // Why a proxy route cannot be sized. leg: {ref, beta, full (unrounded size in ref units), qty (lot-rounded),
 // lot, price (ref price)}. when: "today" or "fit-window". Returns a sentence, or null if the size is usable.
 export function proxyProblem(leg, when) {
+  const at = when === "today" ? "today's" : when;
   if (!(leg.beta > 0))
-    return `No proxy hedge: the ${when} fit with ${leg.ref} has beta ${Number(leg.beta).toFixed(2)}, so a ${leg.ref} short would not offset this holding.`;
+    return `No proxy hedge: ${at} fit with ${leg.ref} has beta ${Number(leg.beta).toFixed(2)}, so a ${leg.ref} short would not offset this holding.`;
   if (!(leg.qty > 0)) {
     const size = Number(Number(leg.full).toPrecision(2));
-    return `No proxy hedge: with beta ${leg.beta.toFixed(2)} to ${leg.ref}, the ${when} proxy size is ${size} ${leg.ref} (about ${usd(leg.full * leg.price)}), below one Phoenix ${leg.ref} lot (${leg.lot} ${leg.ref}).`;
+    return `No proxy hedge: with beta ${leg.beta.toFixed(2)} to ${leg.ref}, ${at} proxy size is ${size} ${leg.ref} (about ${usd(leg.full * leg.price)}), below one Phoenix ${leg.ref} lot (${leg.lot} ${leg.ref}).`;
   }
   return null;
 }
@@ -497,7 +498,10 @@ export function proposal(holdings, c, rules = RULES, books = {}, phoenix = null)
     if (!h.path) { if (h.kind !== "cash") skip(h, h.usd, h.reason?.startsWith("Not analyzed") ? "not analyzed" : "cannot be assessed"); continue; }
     const choice = decide(h, c, rules, "today").choice;
     const usd = h.stats?.today?.usd || 0;
-    if (choice !== "direct" && choice !== "proxy") { skip(h, usd, c > 0 ? "no attractive hedge" : "coverage is 0%"); continue; }
+    if (choice !== "direct" && choice !== "proxy") {
+      skip(h, usd, !(c > 0) ? "coverage is 0%" : choice === "none" ? "no attractive hedge" : h.proxyRejected ? "no usable proxy" : "no hedge route");
+      continue;
+    }
     const leg = h[choice].today, beta = choice === "direct" ? 1 : leg.beta;
     const risk = usd * (h.stats?.today?.sigma ?? NaN) * Math.sqrt(TEST);
     if (!groups.has(leg.instrument)) groups.set(leg.instrument, {legs: [], rate: leg.dailyRate ?? 0});
