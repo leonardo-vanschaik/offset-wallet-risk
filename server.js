@@ -1,7 +1,7 @@
 import {createServer} from "node:http";
 import {readFile} from "node:fs/promises";
 import {report} from "./data.js";
-const files=new Map([["/",["index.html","text/html"]],["/demo",["demo.html","text/html"]],["/app.js",["app.js","text/javascript"]],["/style.css",["style.css","text/css"]]]);
+const files=new Map([["/",["public/index.html","text/html"]],["/demo",["public/demo.html","text/html"]],["/app.js",["public/app.js","text/javascript"]],["/style.css",["public/style.css","text/css"]],["/risk.js",["risk.js","text/javascript"]]]);
 const b58="123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 function address(s) {
   if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(s)) return false;
@@ -30,7 +30,7 @@ createServer(async (req,res) => {
     }
     if(files.has(url.pathname)){
       const [name,type]=files.get(url.pathname);
-      return send(200,await readFile(new URL("./public/"+name,import.meta.url)),type);
+      return send(200,await readFile(new URL("./"+name,import.meta.url)),type);
     }
     if(url.pathname!=="/api/report") return send(404,"{}");
     const owner=url.searchParams.get("wallet");

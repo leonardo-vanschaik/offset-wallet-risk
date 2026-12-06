@@ -1,17 +1,38 @@
 <!doctype html>
 <html lang="en">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#101817"><title>Offset | Wallet risk</title><link rel="stylesheet" href="/style.css"><script src="/app.js" type="module"></script></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark light"><title>Offset | Wallet risk</title><link rel="stylesheet" href="/style.css"><script src="/app.js" type="module"></script></head>
 <body>
-<header><a class="brand" href="/" aria-label="Offset home"><i></i>Offset</a><span class="divider">/</span><span>Wallet risk</span><a class="method" href="#method">Methodology</a></header>
+<header><a class="brand" href="/" aria-label="Offset wallet risk home"><i></i>Offset</a><span class="divider">/</span><span class="crumb">Wallet risk</span>
+<nav><a href="https://offset-perps-production.up.railway.app/">Back to Offset</a><a href="#method">Method</a><button type="button" id="theme" class="ghost" aria-pressed="false">Light theme</button></nav></header>
 <main>
-<section class="intro"><div><div class="eyebrow">SOLANA PORTFOLIO</div><h1>Risk replay</h1><p>See which positions a hedge could cover, and what risk would remain.</p></div>
-<form id="scan"><label for="wallet">Solana wallet</label><div class="field"><input id="wallet" autocomplete="off" spellcheck="false" placeholder="Paste a public address" required><button>Analyze</button></div><button class="link" type="button" id="example">Use example portfolio</button></form></section>
+<section class="intro"><div><div class="eyebrow">SOLANA WALLET RISK</div><h1>What can I hedge?</h1><p>Each holding is identified by mint. See which have a verified Phoenix market, which have only a SOL or BTC proxy, and which cannot be assessed. Then see how each choice did on days the model never saw.</p></div>
+<form id="scan" novalidate><label for="wallet">Solana wallet</label><div class="field"><input id="wallet" name="wallet" autocomplete="off" spellcheck="false" placeholder="Paste a public address"><button>Analyze</button></div><p id="formError" class="error" role="alert" hidden></p><button class="link" type="button" id="example">Use the illustrative example</button></form></section>
 <p id="status" role="status">Loading portfolio data...</p>
-<section class="grid" id="desk" hidden><article class="chart-card"><div class="heading"><div><div class="eyebrow">HISTORICAL REPLAY</div><h2>Portfolio change</h2></div><span id="period"></span></div>
-<div id="figures"></div><canvas id="plot" role="img" aria-label="Cumulative dollar change for held positions and paper hedge"></canvas><div class="key"><span class="dot mint"></span>With paper hedge <span class="dot silver"></span>Hold only</div></article>
-<aside><h2>Hedge settings</h2><label for="coverage">Target coverage <output id="fraction"></output></label><input id="coverage" type="range" min="0" max="100" step="5" value="50"><div class="ticks"><span>0%</span><span>100%</span></div>
-<label for="fee">Cost per trade (basis points)</label><input id="fee" type="number" min="0" max="100" step="1" value="10"><label for="carry">Daily funding paid by short (bps)</label><input id="carry" type="number" min="-100" max="100" step="1" value="0"><p>Adjustable cost assumptions. A negative funding cost pays the short.</p></aside></section>
-<section id="assets" hidden><div class="heading"><h2>Positions</h2><span id="scope"></span></div><div id="list"></div></section>
-<details id="method"><summary>How this replay works</summary><p>Quantities stay fixed at the selected wallet balance. The model tests today's holdings over an earlier period. It does not reconstruct your trades. Coverage excludes assets with missing data and existing derivative positions.</p><p>Direct hedges use spot USD as a proxy for the perp price. A SOL proxy uses 60 earlier daily returns to estimate beta. It qualifies when beta is positive and at most 3 and R squared is at least 0.35. The next 14 days test that fixed hedge size. The replay charges entry and exit costs and your daily funding assumption. Actual funding, market depth, basis, liquidation, and collateral requirements can change the result.</p></details>
-<footer><a href="https://www.coingecko.com/en/api" target="_blank" rel="noreferrer">Data provided by CoinGecko</a><span>Phoenix market directory</span><span>Paper trading</span><a href="/demo">Watch demo</a><a href="https://github.com/leonardo-vanschaik/offset-wallet-risk">Source code</a></footer>
+<p id="banner" class="banner" hidden></p>
+
+<section id="summary" class="card" hidden><div class="heading"><div><div class="eyebrow">WHAT YOU HOLD</div><h2>Coverage by route</h2></div><span id="scope"></span></div><div id="classes" class="classes"></div></section>
+
+<section class="grid" id="desk" hidden>
+<aside class="card"><h2>Hedge settings</h2>
+<div><label for="coverage">Target coverage <output id="fraction"></output></label><input id="coverage" type="range" min="0" max="100" step="5" value="100"><div class="ticks"><span>0%</span><span>100%</span></div></div>
+<div><label for="limit">Maximum cost as a share of risk removed (%)</label><input id="limit" type="number" min="1" max="100" step="1" value="25"></div>
+<p>A hedge is called unattractive when its expected cost over 14 days is above this share of the one-sigma 14-day risk it removes, when the Phoenix book cannot fill it, or when a proxy correlates weakly (fit R² below 0.35 or a median held-out variance reduction below 30%). When both routes pass, the one with the higher score wins: risk removed minus cost divided by this share. Costs use the live Phoenix fee and order book. Funding uses actual hourly Phoenix rates.</p></aside>
+<article class="card"><div class="heading"><div><div class="eyebrow">HELD-OUT TEST</div><h2>Wallet result on unseen days</h2></div></div>
+<div class="timeline" aria-hidden="true"><div class="seg fit"><span>Fit</span><b id="fitDates"></b></div><div class="seg test"><span>Held-out test</span><b id="testDates"></b></div></div>
+<p class="sub" id="windowText"></p>
+<canvas id="plot" role="img" aria-label="Cumulative dollar change in the held-out window for each strategy"></canvas>
+<div class="key" id="key"></div>
+<div class="table-wrap"><table id="strategies"><caption class="sr">Wallet strategies over the held-out window</caption><thead><tr><th scope="col">Strategy</th><th scope="col">14-day change</th><th scope="col">Typical daily swing</th><th scope="col">Worst day</th><th scope="col" id="eventHead">Event day</th><th scope="col">Trading cost</th><th scope="col">Funding</th><th scope="col">Left unhedged</th></tr></thead><tbody></tbody></table></div>
+<p class="sub" id="eventText"></p></article>
+</section>
+
+<section id="assets" class="card" hidden><div class="heading"><div><div class="eyebrow">EVERY HOLDING</div><h2>Holdings by value</h2></div><span id="count"></span></div><div id="list"></div><details id="dust" hidden><summary id="dustLabel"></summary><div id="dustList"></div></details></section>
+
+<details id="method" class="card"><summary>How this works</summary>
+<p><b>Identify.</b> CoinGecko wallet balances give each mint, its coin ID, decimals and balance. The example uses illustrative quantities and resolves its mints the same way. A token without a coin ID cannot be assessed. A token using a well-known symbol without a recognized mint is flagged as a possible imitation. A stablecoin counts as cash only if its mint matches the contract CoinGecko lists.</p>
+<p><b>Classify.</b> A holding is a verified direct route only when one active Phoenix crypto market carries the same CoinGecko ID, the mint matches CoinGecko's Solana contract, decimals agree, the contract multiplier is known (kBONK is 1000 BONK), the Phoenix mark matches the CoinGecko price times that multiplier within 5%, and the position is at least one Phoenix lot. The market list is read live, so new markets qualify without code changes. A tokenized stock whose ticker matches a Phoenix stock perp is shown as needing verification, because the token to share ratio is not read onchain. Anything else with enough clean price history gets a SOL or BTC proxy, whichever fits better.</p>
+<p><b>Fit and test.</b> The proxy beta is fitted on 60 daily returns. The next 14 days are held out: the hedge size is fixed at the end of the fit window and never sees those days. Five earlier windows repeat the same test, so a holding shows the periods where its proxy did poorly. The rule-based wallet choice also uses only data known at the end of the fit window, except for today's order book.</p>
+<p><b>Costs.</b> Entry and exit pay the Phoenix taker fee plus the measured price impact on today's book for that size. Funding uses actual hourly Phoenix rates for the window. Positive rates pay a short; negative rates cost a short. Spot P&amp;L uses CoinGecko daily closes. Hedge P&amp;L uses Phoenix daily mark closes when available, so basis shows up as residual risk.</p>
+<p><b>Limits.</b> Quantities stay fixed at today's balance. No order is placed. Collateral, liquidation and margin are outside this model. Risk figures use daily data: a 14-day window is short, so read the walk-forward windows too.</p></details>
+<footer><a href="https://www.coingecko.com/en/api" target="_blank" rel="noreferrer">Data provided by CoinGecko</a><a href="https://perp-api.phoenix.trade/v1/view/exchange/markets" target="_blank" rel="noreferrer">Phoenix market directory</a><span>Paper analysis, no orders</span><a href="/demo">Watch demo</a><a href="https://github.com/leonardo-vanschaik/offset-wallet-risk">Source code</a></footer>
 </main></body></html>

@@ -1,85 +1,258 @@
-const $=id=>document.getElementById(id);
-const dollars=new Intl.NumberFormat("en-US",{style:"currency",currency:"USD",maximumFractionDigits:2});
-const units=new Intl.NumberFormat("en-US",{maximumSignificantDigits:6});
-const asDate=t=>new Date(t).toISOString().slice(0,10);
-const node=(tag,text,cls)=>{const n=document.createElement(tag);n.textContent=text;if(cls)n.className=cls;return n;};
-let report, paths=[], request=0;
-async function load(wallet){
-  const index=++request;
-  $("status").textContent="Reading holdings, markets and dated prices...";
-  $("desk").hidden=true;$("assets").hidden=true;
-  try{
-    const res=await fetch("/api/report"+(wallet?"?wallet="+encodeURIComponent(wallet):""));
-    const data=await res.json();
-    if(index!==request)return;
-    if(!res.ok)throw Error(data.error||"Report unavailable.");
-    report=data;
-    const source=data.source==="wallet"?"Public wallet":data.source==="snapshot"?"Saved example portfolio":"Example portfolio";
-    $("status").textContent=source+" · "+(data.source==="wallet"?"Read-only balances":"Illustrative holdings")+" · Data read "+new Date(data.readAt).toLocaleString()+".";
-    $("assets").hidden=false;$("desk").hidden=!data.holdings.some(h=>h.model);
-    $("period").textContent=asDate(data.start)+" to "+asDate(data.end)+" UTC";
-    $("scope").textContent=data.holdings.filter(h=>h.model).length+" in replay / "+data.count+" reported";
-    drawRows(); render();
-  } catch(e){if(index===request)$("status").textContent=e.message;}
+import {decide, legCost, medianVR, qualifies, RULES, strategies, TEST} from "/risk.js";
+const $ = id => document.getElementById(id);
+const money = n => {
+  if (!Number.isFinite(n)) return "n/a";
+  const a = Math.abs(n);
+  return new Intl.NumberFormat("en-US", {style: "currency", currency: "USD", maximumFractionDigits: a >= 1000 ? 0 : 2, minimumFractionDigits: a >= 1000 ? 0 : 2}).format(n);
+};
+const signed = n => (n > 0 ? "+" : "") + money(n);
+const qty = n => new Intl.NumberFormat("en-US", {maximumSignificantDigits: 6}).format(n);
+const paid = n => n >= 0 ? money(n) + " paid" : money(-n) + " received";
+const pct = n => Number.isFinite(n) ? Math.round(n * 100) + "%" : "n/a";
+const day = t => new Date(t).toISOString().slice(0, 10);
+const node = (tag, text, cls) => { const n = document.createElement(tag); if (text != null) n.textContent = text; if (cls) n.className = cls; return n; };
+const CLASSES = {
+  direct: {tag: "Direct", label: "Verified direct market"},
+  stock: {tag: "Check", label: "Stock perp, needs verification"},
+  proxy: {tag: "Proxy", label: "Proxy only (SOL or BTC)"},
+  none: {tag: "No data", label: "Cannot be assessed"},
+  cash: {tag: "Cash", label: "Verified stablecoin"},
+  skip: {tag: "Skipped", label: "Not analyzed"}
+};
+const LINES = [["none", "No hedge"], ["direct", "Direct only"], ["proxy", "Proxy only"], ["rule", "Rule-based choice"]];
+let report = null, request = 0, last = [null, null];
+
+function settings() {
+  const c = Number($("coverage").value) / 100, lim = Number($("limit").value);
+  const valid = $("limit").value !== "" && $("limit").checkValidity();
+  return {c, rules: {...RULES, maxCostShare: (valid ? lim : 25) / 100}, valid};
 }
-function drawRows(){
-  $("list").replaceChildren();
-  if(!report.holdings.length)$("list").append(node("p","No holdings returned for this address.","sub"));
-  for(const [index,h] of report.holdings.entries()){
-    const row=node("div","","row"),name=node("div",""),reason=node("div","");
-    name.append(node("strong",h.symbol),node("span",units.format(h.units)+" units","sub"));
-    const meta=node("details","");meta.append(node("summary","Mint and data source"),node("p",h.mint+" / "+(h.coin||"Unknown ID")));
-    reason.append(node("span",h.reason,"sub"),meta);
-    if(h.model && !["Direct"].includes(h.kind))reason.append(node("span","Training beta "+h.model.beta.toFixed(2)+" · R² "+h.model.r2.toFixed(2),"sub"));
-    const instrument=node("div","","route"); instrument.append(node("strong",h.kind));
-    if(h.model){const amount=node("span","","sub");amount.id="size-"+index;instrument.append(amount);}
-    row.append(name,reason,instrument);$("list").append(row);
+const klass = h => h.reason?.startsWith("Not analyzed") ? "skip" : h.kind;
+const value = h => Number.isFinite(h.usd) ? h.usd : -1;
+const isDust = h => !h.path && h.kind !== "cash" && !(value(h) >= 1);
+
+async function load(wallet, push = true) {
+  const index = ++request;
+  $("status").textContent = "Reading holdings, Phoenix markets, funding and dated prices...";
+  try {
+    const res = await fetch("/api/report" + (wallet ? "?wallet=" + encodeURIComponent(wallet) : ""));
+    const data = await res.json();
+    if (index !== request) return;
+    if (!res.ok) throw Error(data.error || "Report unavailable.");
+    report = data;
+    if (push) history.replaceState(null, "", wallet ? "?wallet=" + encodeURIComponent(wallet) : location.pathname);
+    const source = data.source === "wallet" ? "Public wallet, read-only balances" : data.source === "snapshot" ? "Saved example from " + day(data.end) : "Example portfolio";
+    $("status").textContent = source + ". Data read " + new Date(data.readAt).toLocaleString() + ".";
+    $("banner").hidden = data.source === "wallet";
+    $("banner").textContent = "Illustrative holdings: the quantities are made up to show each case. Prices, Phoenix markets, order books and funding are real" + (data.source === "snapshot" ? " as saved on " + day(data.end) + (data.note ? " (" + data.note + ")" : "") : "") + ".";
+    for (const id of ["summary", "assets"]) $(id).hidden = false;
+    $("desk").hidden = !data.holdings.some(h => h.path);
+    drawSummary(); drawRows(); render();
+  } catch (e) {
+    if (index === request) $("status").textContent = e.message + (report ? " The previous result is still shown." : "");
   }
 }
-function render(){
-  if(!report || $("desk").hidden)return;
-  const fraction=Number($("coverage").value)/100;
-  $("fraction").textContent=Math.round(fraction*100)+"%";
-  if(![$("fee"),$("carry")].every(i=>i.value!=="" && i.checkValidity())){
-    $("figures").textContent="Enter costs within the allowed range.";paths=[];draw();return;
+
+function drawSummary() {
+  const groups = {};
+  for (const h of report.holdings) {
+    const k = klass(h); groups[k] ??= {n: 0, usd: 0, unpriced: 0};
+    groups[k].n++; if (Number.isFinite(h.usd)) groups[k].usd += h.usd; else groups[k].unpriced++;
   }
-  const fee=Number($("fee").value)/10000, funding=Number($("carry").value)/10000;
-  paths=Array.from({length:15},()=>[0,0]);
-  for(const [index,h] of report.holdings.entries()){
-    if(!h.model)continue;
-    $("size-"+index).textContent=h.model.tradable ? "Paper short "+units.format(fraction*h.model.hedgeUnits)+" "+h.market : "No paper short";
-    let carry=0;
-    h.model.path.forEach(({spot,hedge,exitNotional},i)=>{
-      if(i>0)carry+=h.model.path[i-1].exitNotional*funding;
-      paths[i][0]+=spot;
-      paths[i][1]+=spot+fraction*(hedge-carry-fee*(h.model.startNotional+exitNotional));
-    });
-  }
-  const [hold,paper]=paths.at(-1);
-  $("figures").replaceChildren(node("strong",dollars.format(paper)),node("span","Hold only "+dollars.format(hold)));
-  draw();
+  $("classes").replaceChildren(...Object.keys(CLASSES).filter(k => groups[k]).map(k => {
+    const box = node("div", null, "class-box k-" + k);
+    box.append(node("span", CLASSES[k].tag, "badge k-" + k), node("strong", money(groups[k].usd)), node("span", groups[k].n + " " + (groups[k].n === 1 ? "holding" : "holdings") + " · " + CLASSES[k].label + (groups[k].unpriced ? " · " + groups[k].unpriced + " without a reliable value" : ""), "sub"));
+    return box;
+  }));
+  const missing = (report.count || 0) - (report.returned ?? report.holdings.length);
+  $("scope").textContent = report.count + " reported · " + report.holdings.length + " listed · " + report.analyzed + " classified" + (missing > 0 ? " · " + missing + " not returned by the API" : "");
+  $("count").textContent = report.holdings.length + " holdings";
 }
-function draw(){
-  const c=$("plot");
-  if(!c.clientWidth)return;
-  const w=c.clientWidth,h=c.clientHeight,r=window.devicePixelRatio||1;
-  c.width=w*r;c.height=h*r;
-  const ctx=c.getContext("2d");ctx.scale(r,r);
-  if(!paths.length)return;
-  const vals=paths.flat(), min=Math.min(0,...vals),max=Math.max(0,...vals);
-  const l=8,right=w-70, top=12,bottom=h-14, y=n=>bottom-(n-min)/(max-min||1)*(bottom-top);
-  for(const n of [...new Set([min,0,max])]){
-    ctx.beginPath();ctx.strokeStyle="#34463d";ctx.moveTo(l,y(n));ctx.lineTo(right,y(n));ctx.stroke();
-    ctx.font="11px monospace";ctx.fillStyle="#a6b8ab";ctx.fillText("$"+n.toFixed(1),right+7,y(n)+4);
-  }
-  for(const s of [0,1]){
-    ctx.beginPath();ctx.strokeStyle=s?"#adf3bb":"#99a9a3";ctx.lineWidth=s?2.7:1.7;
-    paths.forEach((p,i)=>{const x=l+i/(paths.length-1)*(right-l);if(i===0)ctx.moveTo(x,y(p[s]));else ctx.lineTo(x,y(p[s]));});ctx.stroke();
-  }
-  c.setAttribute("aria-label","14-day portfolio change with paper hedge "+dollars.format(paths.at(-1)[1])+"; hold only "+dollars.format(paths.at(-1)[0]));
+
+function cell(text, cls) { return node("td", text, cls); }
+function drawRows() {
+  const rows = [...report.holdings].sort((a, b) => value(b) - value(a));
+  const main = rows.filter(h => !isDust(h)), dust = rows.filter(isDust);
+  $("list").replaceChildren(...(main.length ? main.map(row) : [node("p", "No priced holdings returned for this address.", "sub")]));
+  $("dust").hidden = !dust.length;
+  $("dustLabel").textContent = "Show " + dust.length + " more " + (dust.length === 1 ? "holding" : "holdings") + " (dust, unpriced or not analyzed)";
+  $("dustList").replaceChildren(...dust.map(row));
 }
-$("scan").addEventListener("submit",e=>{e.preventDefault();load($("wallet").value.trim());});
-$("example").addEventListener("click",()=>{$("wallet").value="";load("");});
-for(const id of ["coverage","fee","carry"])$(id).addEventListener("input",render);
-new ResizeObserver(draw).observe($("plot"));
-load("");
+function row(h) {
+  const k = klass(h), wrap = node("article", null, "holding");
+  const top = node("div", null, "holding-top");
+  const name = node("div", null, "name");
+  name.append(node("strong", h.symbol), node("span", qty(h.units) + " " + h.symbol + (h.illustrative ? " · illustrative quantity" : ""), "sub"));
+  const val = node("div", Number.isFinite(h.usd) ? money(h.usd) : "No reliable value", "value");
+  top.append(name, node("span", CLASSES[k].tag, "badge k-" + k), val);
+  wrap.append(top, node("p", h.reason, "reason"));
+  if (h.path) {
+    const v = node("p", "", "verdict"); v.dataset.verdict = report.holdings.indexOf(h); wrap.append(v);
+  }
+  for (const f of h.flags || []) wrap.append(node("p", (f.level === "block" ? "Blocked: " : "Warning: ") + f.text, "flag " + f.level));
+  const more = node("details", null, "more");
+  more.append(node("summary", h.path ? "Compare routes, checks and held-out windows" : "Mint and checks"));
+  if (h.path) { const t = node("div", null, "compare"); t.dataset.compare = report.holdings.indexOf(h); more.append(t); }
+  if (h.checks?.length) {
+    const ul = node("ul", null, "checks");
+    for (const c of h.checks) { const li = node("li", null, c.ok ? "pass" : "fail"); li.append(node("b", c.ok ? "Pass" : "Fail"), document.createTextNode(" " + c.label + ": " + c.detail)); ul.append(li); }
+    more.append(ul);
+  }
+  if (h.proxy && h.walk?.length) more.append(walkTable(h));
+  more.append(node("p", (h.tokenType === "native" ? "Native SOL (no token mint)" : "Mint " + h.mint) + " · CoinGecko ID " + (h.coin || "none") + (Number.isFinite(h.decimals) ? " · " + h.decimals + " decimals" : ""), "mono sub"));
+  wrap.append(more);
+  return wrap;
+}
+function walkTable(h) {
+  const box = node("div", null, "table-wrap");
+  const t = node("table"); t.append(node("caption", "Proxy walk-forward: each window fits 60 days, then tests the next 14 days with CoinGecko prices for both legs."));
+  const head = node("tr"); for (const c of ["Test window", "Proxy", "Beta", "Fit R²", "Variance removed", "Unhedged", "Hedged", ""]) head.append(node("th", c));
+  { const th = node("thead"); th.append(head); t.append(th); }
+  const body = node("tbody");
+  for (const w of h.walk) {
+    const tr = node("tr", null, w.vr < RULES.minWalkVR ? "poor" : "");
+    tr.append(cell(day(w.fitEnd) + " to " + day(w.end)), cell(w.ref), cell(w.beta.toFixed(2)), cell(w.r2.toFixed(2)), cell(pct(w.vr)), cell(signed(w.unhedged)), cell(signed(w.hedged)),
+      cell((w.window === 0 ? "Latest window. " : "") + (w.vr < 0 ? "Proxy added risk" : w.vr < RULES.minWalkVR ? "Proxy did poorly" : "")));
+    body.append(tr);
+  }
+  t.append(body); box.append(t);
+  return box;
+}
+
+function compare(h, c, rules) {
+  const today = decide(h, c, rules, "today");
+  const t = node("table"), head = node("tr");
+  for (const x of ["", "No hedge", "Direct", "Proxy"]) head.append(node("th", x));
+  t.append(node("caption", "Held-out rows use " + day(report.test.start) + " to " + day(report.test.end) + ". Today rows use the latest 60 days and today's book."));
+  { const th = node("thead"); th.append(head); t.append(th); }
+  const body = node("tbody");
+  const legs = {direct: h.direct, proxy: h.proxy};
+  const held = kind => {
+    const leg = legs[kind]?.replay;
+    if (!leg) return null;
+    const lc = legCost(leg, c), path = h.path.spot.map((s, i) => s + c * leg.path[i] - lc.path[i]);
+    const daily = path.slice(1).map((v, i) => v - path[i]);
+    return {end: path.at(-1), swing: Math.sqrt(daily.reduce((a, x) => a + x * x, 0) / daily.length), lc};
+  };
+  const spotDaily = h.path.spot.slice(1).map((v, i) => v - h.path.spot[i]);
+  const none = {end: h.path.spot.at(-1), swing: Math.sqrt(spotDaily.reduce((a, x) => a + x * x, 0) / spotDaily.length)};
+  const H = {direct: held("direct"), proxy: held("proxy")};
+  const na = kind => kind === "direct" ? (h.kind === "proxy" ? "No verified market" : "n/a") : "n/a";
+  const line = (label, fnNone, fn) => {
+    const tr = node("tr"); tr.append(node("th", label));
+    tr.append(cell(fnNone));
+    for (const kind of ["direct", "proxy"]) tr.append(cell(legs[kind] ? fn(kind) : na(kind)));
+    body.append(tr);
+  };
+  line("Hedge today", "None", k => {
+    const l = legs[k].today; const extra = k === "proxy" ? " (beta " + l.beta.toFixed(2) + ", R² " + l.r2.toFixed(2) + ")" : l.unverified ? " (ratio unverified)" : "";
+    return "Short " + qty(l.qty * c) + " " + l.instrument + extra;
+  });
+  line("Held-out 14-day change", signed(none.end), k => signed(H[k].end));
+  line("Held-out typical daily swing", money(none.swing), k => money(H[k].swing));
+  line("Held-out trading cost", money(0), k => H[k].lc.fillable ? money(H[k].lc.trade) : "Book too thin");
+  line("Held-out funding (Phoenix actual)", money(0), k => paid(H[k].lc.funding));
+  line("Funding rate now, per year", "n/a", k => legs[k].today.annual == null ? "Unavailable" : (legs[k].today.annual * 100).toFixed(1) + "% " + (legs[k].today.annual >= 0 ? "paid to shorts" : "paid by shorts"));
+  line("One-sigma 14-day risk left today", money(today.options.direct?.risk ?? today.options.proxy?.risk ?? h.stats.today.usd * h.stats.today.sigma * Math.sqrt(TEST)), k => today.options[k] ? money(today.options[k].left) : "n/a");
+  line("Expected 14-day cost today", money(0), k => today.options[k] ? (today.options[k].cost.fillable ? money(today.options[k].cost.total) : "Book too thin") : "n/a");
+  line("Data for hedge leg", "CoinGecko", k => legs[k].replay.source);
+  t.append(body);
+  const wrap = node("div", null, "table-wrap"); wrap.append(t);
+  return wrap;
+}
+
+function render() {
+  if (!report) return;
+  const {c, rules, valid} = settings();
+  $("fraction").textContent = Math.round(c * 100) + "%";
+  if (!valid) { $("windowText").textContent = "Enter a cost limit from 1 to 100."; return; }
+  for (const el of document.querySelectorAll("[data-verdict]")) {
+    const h = report.holdings[Number(el.dataset.verdict)];
+    const d = decide(h, c, rules, "today");
+    el.textContent = "Today: " + d.text;
+    el.className = "verdict " + (d.choice === "direct" || d.choice === "proxy" ? "go" : "stop");
+  }
+  for (const el of document.querySelectorAll("[data-compare]")) {
+    const h = report.holdings[Number(el.dataset.compare)];
+    el.replaceChildren(compare(h, c, rules));
+  }
+  if ($("desk").hidden) return;
+  $("fitDates").textContent = day(report.fit.start) + " to " + day(report.fit.end);
+  $("testDates").textContent = day(report.test.start) + " to " + day(report.test.end);
+  $("windowText").textContent = "Hedge sizes are fixed on " + day(report.fit.end) + " from the fit window. The chart shows only the held-out days, which no fit used.";
+  const plans = strategies(report.holdings, c, rules);
+  const ev = report.event;
+  $("eventHead").textContent = ev ? "SOL " + (ev.change * 100).toFixed(1) + "% day" : "Event day";
+  const body = $("strategies").tBodies[0]; body.replaceChildren();
+  for (const p of plans) {
+    const tr = node("tr"); tr.append(node("th", p.label));
+    tr.append(cell(signed(p.end)), cell(money(p.rms)), cell(money(p.worst)), cell(ev ? signed(p.daily[ev.index - 1]) : "n/a"),
+      cell(money(p.trade)), cell(paid(p.funding)), cell(money(p.open + p.unassessed)));
+    body.append(tr);
+  }
+  $("eventText").textContent = (ev ? "Largest SOL move in the test window: " + day(ev.from) + " to " + day(ev.to) + " UTC closes, " + (ev.change * 100).toFixed(1) + "% (CoinGecko daily prices). " : "") +
+    "Left unhedged counts priced holdings with no hedge in that strategy plus holdings that cannot be assessed. Typical daily swing is the root mean square of daily dollar changes.";
+  last = [plans, ev];
+  draw(plans, ev);
+}
+
+function css(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
+function draw(plans, ev) {
+  const cv = $("plot");
+  if (!cv.clientWidth || !plans) return;
+  const w = cv.clientWidth, h = cv.clientHeight, r = window.devicePixelRatio || 1;
+  cv.width = w * r; cv.height = h * r;
+  const ctx = cv.getContext("2d"); ctx.scale(r, r);
+  const vals = plans.flatMap(p => p.path), min = Math.min(0, ...vals), max = Math.max(0, ...vals);
+  const left = 8, right = w - 84, top = 18, bottom = h - 22, n = plans[0].path.length;
+  const x = i => left + i / (n - 1) * (right - left), y = v => bottom - (v - min) / (max - min || 1) * (bottom - top);
+  ctx.font = "11px ui-monospace, monospace"; ctx.fillStyle = css("--soft"); ctx.strokeStyle = css("--line"); ctx.lineWidth = 1;
+  const ticks = [];
+  for (const v of [0, max, min]) if (!ticks.some(t => Math.abs(y(t) - y(v)) < 14)) ticks.push(v);
+  for (const v of ticks) {
+    ctx.beginPath(); ctx.moveTo(left, y(v)); ctx.lineTo(right, y(v)); ctx.stroke();
+    ctx.fillText(signed(v), right + 6, y(v) + 4);
+  }
+  ctx.fillText(day(report.test.start), left, h - 6);
+  const endLabel = day(report.test.end); ctx.fillText(endLabel, right - ctx.measureText(endLabel).width, h - 6);
+  ctx.fillText("Held-out test only. Not used in any fit.", left, 11);
+  if (ev) {
+    ctx.save(); ctx.setLineDash([3, 3]); ctx.strokeStyle = css("--warn");
+    ctx.beginPath(); ctx.moveTo(x(ev.index), top); ctx.lineTo(x(ev.index), bottom); ctx.stroke(); ctx.restore();
+    ctx.fillStyle = css("--warn"); const t = "SOL " + (ev.change * 100).toFixed(1) + "%"; ctx.fillText(t, Math.max(left, x(ev.index) - ctx.measureText(t).width - 4), top + 10);
+  }
+  const styles = {none: [css("--soft"), [], 1.6], direct: [css("--direct"), [6, 3], 2], proxy: [css("--proxy"), [2, 3], 2], rule: [css("--mint"), [], 2.8]};
+  for (const p of plans) {
+    const [color, dash, width] = styles[p.id];
+    ctx.save(); ctx.strokeStyle = color; ctx.setLineDash(dash); ctx.lineWidth = width; ctx.beginPath();
+    p.path.forEach((v, i) => i ? ctx.lineTo(x(i), y(v)) : ctx.moveTo(x(i), y(v))); ctx.stroke(); ctx.restore();
+  }
+  $("key").replaceChildren(...LINES.map(([id, label]) => { const s = node("span", label, "line l-" + id); return s; }));
+  cv.setAttribute("aria-label", "Held-out test " + day(report.test.start) + " to " + day(report.test.end) + ". " + plans.map(p => p.label + " " + signed(p.end)).join("; "));
+}
+
+function setTheme(light) {
+  document.documentElement.dataset.theme = light ? "light" : "dark";
+  $("theme").textContent = light ? "Dark theme" : "Light theme";
+  $("theme").setAttribute("aria-pressed", String(light));
+  try { localStorage.setItem("offset-theme", light ? "light" : "dark"); } catch {}
+  render();
+}
+let stored = null; try { stored = localStorage.getItem("offset-theme"); } catch {}
+setTheme(stored ? stored === "light" : matchMedia("(prefers-color-scheme: light)").matches);
+$("theme").addEventListener("click", () => setTheme(document.documentElement.dataset.theme !== "light"));
+
+const B58 = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+$("scan").addEventListener("submit", e => {
+  e.preventDefault();
+  const v = $("wallet").value.trim();
+  if (!B58.test(v)) { $("formError").textContent = "Enter a valid Solana wallet address."; $("formError").hidden = false; return; }
+  $("formError").hidden = true; load(v);
+});
+$("example").addEventListener("click", () => { $("wallet").value = ""; $("formError").hidden = true; load(""); });
+for (const id of ["coverage", "limit"]) $(id).addEventListener("input", render);
+new ResizeObserver(() => draw(...last)).observe($("plot"));
+addEventListener("resize", () => draw(...last));
+const initial = new URLSearchParams(location.search).get("wallet") || "";
+$("wallet").value = initial;
+load(initial, false);

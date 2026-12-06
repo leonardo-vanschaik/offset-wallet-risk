@@ -1,78 +1,254 @@
 import {readFile} from "node:fs/promises";
-import {closes, DAY, JUP_MINT, replay, route, SOL_MINT, TEST} from "./risk.js";
-const samples = [
-  {symbol:"SOL", mint:SOL_MINT, coin:"solana", units:8},
-  {symbol:"JUP", mint:JUP_MINT, coin:"jupiter-exchange-solana", units:2300},
-  {symbol:"WIF", mint:"EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm", coin:"dogwifcoin", units:900}
+import {split, bookSteps, classify, roundLots, RULES, STABLE, DAY, dailyFunding, daily, FIT, fit, HISTORY, pickProxy, quality, REF_COINS, REFS, replay,
+  SOL_MINT, TEST, walkForward, WSOL_MINT} from "./risk.js";
+
+// Illustrative quantities only. Every row is identified by mint, like a wallet row.
+export const EXAMPLE = [
+  {mint: SOL_MINT, units: 60},
+  {mint: "J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn", units: 150},         // JitoSOL
+  {mint: "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN", units: 20_000},       // JUP
+  {mint: "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263", units: 2_000_000_000}, // BONK
+  {mint: "EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm", units: 10_000},      // WIF
+  {mint: "HZ1JovNiVvGrGNiiYvEozEVgZ58xaU3RKwX8eACQBCt3", units: 50_000},      // PYTH
+  {mint: "orcaEKTdK7LKz57vaAYr9QeNsVEPfiu6QeMU1kektZE", units: 45_000},       // ORCA
+  {mint: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", units: 2000},        // USDC
+  {mint: "52PYbGBTCZrCXJXavXwe254iuZup4JZ1UWgCCFK9Bv7m", units: 1000}         // unrecognized token seen in a public wallet
 ];
+export const MAX_ANALYZED = 12;
+
 const cache = new Map();
 function cached(key, ms, load) {
   const item = cache.get(key);
   if (item?.until > Date.now()) return item.promise;
   const promise = Promise.resolve().then(load);
-  cache.set(key, {promise, until:Date.now()+ms});
+  cache.set(key, {promise, until: Date.now() + ms});
   promise.catch(() => { if (cache.get(key)?.promise === promise) cache.delete(key); });
-  if (cache.size > 250) cache.delete(cache.keys().next().value);
+  if (cache.size > 500) cache.delete(cache.keys().next().value);
   return promise;
 }
-
-async function json(url, headers) {
-  const res = await fetch(url, {headers, signal:AbortSignal.timeout(9000), redirect:"error"});
-  if (!res.ok) throw Error(res.status === 429 ? "Data provider rate limit. Try again later." : "Data provider unavailable (HTTP "+res.status+").");
+async function pool(items, size, work) {
+  const out = Array(items.length);
+  let next = 0;
+  await Promise.all(Array.from({length: Math.min(size, items.length)}, async () => {
+    while (next < items.length) { const i = next++; out[i] = await work(items[i], i); }
+  }));
+  return out;
+}
+async function json(url, headers = {}) {
+  const res = await fetch(url, {headers, signal: AbortSignal.timeout(12_000), redirect: "error"});
+  if (!res.ok) throw Error(res.status === 429 ? "Data provider rate limit. Try again later." : "Data provider unavailable (HTTP " + res.status + ").");
   return res.json();
 }
-const cg = path => json("https://pro-api.coingecko.com/api/v3"+path, {"x-cg-pro-api-key":process.env.COINGECKO_API_KEY});
-async function readRows(owner) {
-  if (!owner) return {rows:samples, count:samples.length};
-  const info = (await cg("/onchain/wallets/"+owner+"/balances?networks=solana&per_page=10&page=1")).data?.attributes;
-  if (!Array.isArray(info?.balances) || !Number.isInteger(info.total_holdings)) throw Error("Incomplete wallet response.");
-  return {count:info.total_holdings, rows: info.balances.slice(0,10).map(b => {
-    if (b.network !== "solana" || !b.address || !b.balance || !Number.isFinite(Number(b.balance)) || Number(b.balance)<0) throw Error("Incomplete token balance.");
-    return {symbol:String(b.symbol).slice(0,30), mint:b.address, coin:b.coingecko_coin_id, units:Number(b.balance)};
-  })};
-}
-function getPrices(id, end) {
-  return cached("prices:"+id+end, 600_000, async () => {
-    const response = await cg("/coins/"+encodeURIComponent(id)+"/market_chart?vs_currency=usd&days=91&interval=daily");
-    return closes(response.prices, end);
-  });
-}
-async function loadReport(owner) {
-  const end = Math.floor(Date.now()/DAY)*DAY;
-  const [{rows,count}, markets] = await Promise.all([
-    readRows(owner),
-    cached("markets", 60_000, () => json("https://perp-api.phoenix.trade/v1/view/exchange/markets"))
-  ]);
-  if (!Array.isArray(markets) || !markets.length) throw Error("Phoenix directory unavailable.");
-  const holdings=[];
-  for (const row of rows) {
-    const selected = route(row, markets);
-    const item = {...row, ...selected};
-    holdings.push(item);
-    if (!selected.market) continue;
-    try {
-      const asset = await getPrices(row.coin,end);
-      const sol = selected.kind === "Direct" ? asset : await getPrices("solana",end);
-      item.model = replay(asset,sol,row.units,selected.kind);
-      item.usd = row.units*asset.at(-1);
-      if (!item.model.tradable) {
-        item.kind="Uncovered";
-        item.reason="SOL proxy failed the training threshold. Position remains fully exposed in the replay.";
-      }
-    } catch(e) {
-      item.kind="Unavailable";
-      item.reason=e.message;
+const cg = path => json("https://pro-api.coingecko.com/api/v3" + path, {"x-cg-pro-api-key": process.env.COINGECKO_API_KEY});
+// Phoenix's public API limits bursts and answers HTTP 429 with Retry-After. Requests run two at a
+// time and honor Retry-After (capped at 5 seconds) for up to four attempts.
+let phxActive = 0;
+const phxWaiting = [];
+async function phx(path) {
+  if (phxActive >= 2) await new Promise(r => phxWaiting.push(r));
+  phxActive++;
+  try {
+    for (let attempt = 1; ; attempt++) {
+      const res = await fetch("https://perp-api.phoenix.trade" + path, {signal: AbortSignal.timeout(12_000), redirect: "error"});
+      if (res.ok) return res.json();
+      if (attempt >= 4 || (res.status !== 429 && res.status < 500)) throw Error("Phoenix data unavailable (HTTP " + res.status + ").");
+      const wait = Math.min(5, Number(res.headers.get("retry-after")) || attempt);
+      await new Promise(r => setTimeout(r, wait * 1000));
     }
+  } finally { phxActive--; phxWaiting.shift()?.(); }
+}
+const num = v => v === null || v === undefined || v === "" ? NaN : Number(v);
+
+function walletRow(b) {
+  return {symbol: String(b.symbol ?? "?").slice(0, 30), name: String(b.name ?? "").slice(0, 60), mint: String(b.address),
+    coin: b.coingecko_coin_id || null, units: num(b.balance), decimals: Number.isInteger(b.decimals) ? b.decimals : num(b.decimals),
+    raw: b.balance_raw ?? null, tokenType: b.token_type, reserve: num(b.total_reserve_in_usd), price: num(b.price_usd), value: num(b.value_usd)};
+}
+export const MAX_PAGES = 4, PER_PAGE = 50;
+async function readWallet(owner) {
+  const page = n => cg(`/onchain/wallets/${owner}/balances?networks=solana&per_page=${PER_PAGE}&page=${n}`).then(d => d.data?.attributes);
+  const first = await page(1);
+  if (!Array.isArray(first?.balances) || !Number.isInteger(first.total_holdings)) throw Error("Incomplete wallet response.");
+  const pages = Math.min(MAX_PAGES, Math.ceil(first.total_holdings / PER_PAGE));
+  const rest = await Promise.all(Array.from({length: Math.max(0, pages - 1)}, (_, i) => page(i + 2)));
+  const balances = [first, ...rest].flatMap(a => Array.isArray(a?.balances) ? a.balances : []);
+  const rows = balances.filter(b => b.network === "solana" && b.address).map(walletRow);
+  rows.sort((a, b) => (Number.isFinite(b.value) ? b.value : -1) - (Number.isFinite(a.value) ? a.value : -1));
+  return {rows, count: first.total_holdings, totalUsd: num(first.total_value_usd)};
+}
+async function readExample() {
+  const mints = EXAMPLE.filter(e => e.mint !== SOL_MINT).map(e => e.mint);
+  const data = (await cached("multi:" + mints.join(","), 86_400_000, () => cg("/onchain/networks/solana/tokens/multi/" + mints.join(",")))).data || [];
+  const byMint = new Map(data.map(t => [t.attributes?.address, t.attributes]));
+  const rows = EXAMPLE.map(e => {
+    if (e.mint === SOL_MINT) return {symbol: "SOL", name: "Solana", mint: SOL_MINT, coin: "solana", units: e.units, decimals: 9, raw: null, tokenType: "native", reserve: NaN, price: NaN, illustrative: true};
+    const a = byMint.get(e.mint) || {};
+    return {symbol: String(a.symbol ?? "Unknown").slice(0, 30), name: String(a.name ?? "").slice(0, 60), mint: e.mint, coin: a.coingecko_coin_id || null,
+      units: e.units, decimals: num(a.decimals), raw: null, tokenType: "spl", reserve: num(a.total_reserve_in_usd), price: num(a.price_usd), illustrative: true};
+  });
+  return {rows, count: rows.length, totalUsd: NaN};
+}
+
+const coinInfo = id => cached("info:" + id, 86_400_000, async () => {
+  const d = await cg("/coins/" + encodeURIComponent(id) + "?localization=false&tickers=false&market_data=false&community_data=false&developer_data=false&sparkline=false");
+  const s = d.detail_platforms?.solana;
+  return s?.contract_address ? {mint: s.contract_address, decimals: s.decimal_place} : null;
+});
+const chart = (id, end) => cached("chart:" + id + ":" + end, 1_800_000, async () => {
+  const d = await cg("/coins/" + encodeURIComponent(id) + "/market_chart?vs_currency=usd&days=180&interval=daily");
+  const last = Array.isArray(d.prices) ? d.prices.at(-1) : null;
+  return {prices: daily(d.prices, end, HISTORY), volumes: daily(d.total_volumes, end, HISTORY, false), last: Number.isFinite(last?.[1]) ? last[1] : NaN};
+});
+const markets = () => cached("markets", 60_000, () => phx("/v1/view/exchange/markets"));
+const marks = () => cached("marks", 60_000, async () => new Map(((await phx("/v1/markets/stats/latest")).markets || []).map(m => [m.symbol, m.mark_price])));
+const book = sym => cached("book:" + sym, 30_000, () => phx("/v1/view/orderbook/" + encodeURIComponent(sym)));
+const funding = (sym, end) => cached("funding:" + sym + ":" + end, 600_000, async () =>
+  (await phx(`/v1/funding/${encodeURIComponent(sym)}/rates?startTime=${end - 2 * TEST * DAY}&endTime=${Date.now()}`)).rates || []);
+const candles = (sym, end) => cached("candles:" + sym + ":" + end, 600_000, () =>
+  phx(`/v1/candles/${encodeURIComponent(sym)}?timeframe=1d&startTime=${end - (TEST + 2) * DAY}`));
+
+// Phoenix mark closes on each held-out date. A candle opened at T closes at T + 1 day.
+function markPath(rows, start) {
+  const close = new Map((Array.isArray(rows) ? rows : []).map(c => [c.time, c.markClose]));
+  const out = Array.from({length: TEST + 1}, (_, i) => close.get(start + (i - 1) * DAY));
+  return out.every(p => Number.isFinite(p) && p > 0) ? out : null;
+}
+const recentRate = (rates, from, days) => { const f = dailyFunding(rates, from, days); return {rate: f.annual / 365, annual: f.annual, hours: f.hours, expected: f.expected}; };
+
+async function hedgeInputs(sym, end, qtyReplay, qtyToday) {
+  const [b, rates, c] = await Promise.all([book(sym).catch(() => null), funding(sym, end).catch(() => null), candles(sym, end).catch(() => null)]);
+  const start = end - TEST * DAY;
+  return {
+    replayBook: b ? bookSteps(b, qtyReplay) : null, todayBook: b ? bookSteps(b, qtyToday) : null,
+    funding: rates ? dailyFunding(rates, start, TEST) : null,
+    prior: rates ? recentRate(rates, start - TEST * DAY, TEST) : null,
+    recent: rates ? recentRate(rates, Math.floor(Date.now() / 3_600_000) * 3_600_000 - TEST * DAY, TEST) : null,
+    marks: markPath(c, start)
+  };
+}
+
+async function analyze(row, ctx) {
+  const h = {...row, flags: [], checks: []};
+  const native = row.mint === SOL_MINT || row.mint === WSOL_MINT;
+  const coin = native ? "solana" : row.coin;
+  let info = null, series = null;
+  if (!(row.units > 0)) return {...h, kind: "none", usd: 0, reason: "Zero or unreadable balance."};
+  if (coin && !native) info = await coinInfo(coin).catch(() => null);
+  if (coin && !STABLE.has(coin)) series = await chart(coin, ctx.end).catch(e => { h.flags.push({level: "block", text: "Price history unavailable: " + e.message}); return null; });
+  const price = Number.isFinite(series?.last) ? series.last : row.price;
+  h.price = price; h.usd = Number.isFinite(price) ? row.units * price : NaN;
+  const c = classify(row, {markets: ctx.markets, marks: ctx.marks, info, price});
+  Object.assign(h, {kind: c.kind, reason: c.reason, checks: c.checks});
+  h.flags.push(...c.flags);
+  if (c.kind === "none" && !coin) {
+    // Without a coin ID the only value is a pool quote. A thin pool makes that value unreliable.
+    if (!(row.reserve >= RULES.warnReserve)) {
+      if (Number.isFinite(row.value) && row.value >= 1) h.flags.push({level: "warn", text: `Reported value $${Math.round(row.value).toLocaleString("en-US")} rests on ${Number.isFinite(row.reserve) ? "$" + Math.round(row.reserve).toLocaleString("en-US") : "no"} pool reserve. Not counted.`});
+      h.usd = NaN;
+    } else h.usd = row.value;
+    return h;
   }
-  return {source:owner ? "wallet" : "example", readAt:new Date().toISOString(), start:end-TEST*DAY, end, count, holdings};
+  if (c.kind === "none" || c.kind === "cash" || !series) { if (!series && c.kind !== "cash" && c.kind !== "none") h.kind = "none"; return h; }
+  h.flags.push(...quality(series.prices, series.volumes, row.reserve));
+  if (h.flags.some(f => f.level === "block")) { h.kind = "none"; h.reason = "Cannot be assessed: " + h.flags.find(f => f.level === "block").text; return h; }
+
+  const p = series.prices, n = p.length;
+  const {fit: fitWin, test: spot, today: todayWin} = split(p);
+  const own = {replay: fit(fitWin, fitWin), today: fit(todayWin, todayWin)};
+  h.stats = {replay: {usd: row.units * spot[0], sigma: own.replay.sigma}, today: {usd: h.usd, sigma: own.today.sigma}};
+  h.path = {spot: replay(spot, spot, row.units, 0).spot};
+  h.walk = walkForward(p, ctx.refs, row.units).map(w => ({...w, fitEnd: ctx.end - (w.window + 1) * TEST * DAY, end: ctx.end - w.window * TEST * DAY}));
+
+  if (c.kind === "direct" || c.kind === "stock") {
+    const m = c.market, qty = m.contracts, unverified = c.kind === "stock";
+    const todayMark = ctx.marks.get(m.symbol);
+    const x = await hedgeInputs(m.symbol, ctx.end, qty, qty);
+    const hedgePx = x.marks || spot.map(v => v * m.multiplier);
+    if (!x.marks) h.flags.push({level: "warn", text: `Phoenix ${m.symbol} daily marks missing in the test window. Hedge leg uses CoinGecko spot, so basis is not measured.`});
+    const r = replay(spot, hedgePx, row.units, qty);
+    h.direct = {market: m,
+      replay: {instrument: m.symbol, unverified, beta: 1, r2: 1, qty, notional: r.notionals[0], notionals: r.notionals, path: r.hedge, fee: m.fee, book: x.replayBook,
+        funding: x.funding, dailyRate: x.prior?.rate ?? 0, source: x.marks ? "Phoenix marks" : "CoinGecko spot"},
+      today: {instrument: m.symbol, unverified, beta: 1, r2: 1, qty, notional: qty * (todayMark || price * m.multiplier), fee: m.fee, book: x.todayBook,
+        dailyRate: x.recent?.rate ?? 0, annual: x.recent?.annual ?? null, fundingHours: x.recent?.hours ?? 0}};
+    fundingFlags(h, m.symbol, x);
+    if (qty > m.maxContracts) h.flags.push({level: "warn", text: `Size exceeds the first Phoenix leverage tier (${m.maxContracts} ${m.symbol}).`});
+  }
+  // Proxy route for every assessed asset, so a direct route can be compared with a proxy.
+  const refFit = {}, refToday = {};
+  for (const name of REFS) if (ctx.refs[name]?.length >= n) {
+    const w = split(ctx.refs[name].slice(ctx.refs[name].length - n));
+    refFit[name] = w.fit; refToday[name] = w.today;
+  }
+  const fr = pickProxy(fitWin, refFit), ft = pickProxy(todayWin, refToday);
+  if (fr && ft && !(c.kind === "direct" && REFS.some(r => REF_COINS[r] === coin))) {
+    const mr = ctx.refMarkets[fr.ref], mt = ctx.refMarkets[ft.ref];
+    const refSpot = ctx.refs[fr.ref].slice(-TEST - 1);
+    const qtyReplay = roundLots(row.units * spot[0] * fr.beta / refSpot[0], mr.lot);
+    const todayRefPx = ctx.marks.get(ft.ref) || ctx.refLast[ft.ref];
+    const qtyToday = roundLots(row.units * price * ft.beta / todayRefPx, mt.lot);
+    const [xr, xt] = await Promise.all([hedgeInputs(fr.ref, ctx.end, qtyReplay, qtyToday), ft.ref === fr.ref ? null : hedgeInputs(ft.ref, ctx.end, qtyReplay, qtyToday)]);
+    const xToday = xt || xr;
+    const hedgePx = xr.marks || refSpot;
+    const r = replay(spot, hedgePx, row.units, Math.max(0, qtyReplay));
+    h.proxy = {
+      replay: {instrument: fr.ref, ref: fr.ref, beta: fr.beta, r2: fr.r2, qty: qtyReplay, notional: r.notionals[0], notionals: r.notionals, path: r.hedge,
+        fee: mr.fee, book: xr.replayBook, funding: xr.funding, dailyRate: xr.prior?.rate ?? 0, source: xr.marks ? "Phoenix marks" : "CoinGecko spot"},
+      today: {instrument: ft.ref, ref: ft.ref, beta: ft.beta, r2: ft.r2, qty: qtyToday, notional: qtyToday * todayRefPx, fee: mt.fee, book: xToday.todayBook,
+        dailyRate: xToday.recent?.rate ?? 0, annual: xToday.recent?.annual ?? null, fundingHours: xToday.recent?.hours ?? 0}
+    };
+    if (qtyReplay <= 0 || qtyToday <= 0) {
+      const ref = qtyToday <= 0 ? ft.ref : fr.ref;
+      h.flags.push({level: "warn", text: `Too small to hedge with a proxy: below one Phoenix ${ref} lot (${(qtyToday <= 0 ? mt : mr).lot} ${ref}).`});
+      h.proxy = null;
+    }
+    else if (!xr.marks) h.flags.push({level: "warn", text: `Phoenix ${fr.ref} daily marks missing in the test window. Proxy leg uses CoinGecko spot.`});
+  }
+  return h;
+}
+function fundingFlags(h, sym, x) {
+  if (!x.funding) h.flags.push({level: "warn", text: `Phoenix ${sym} funding history unavailable. Funding assumed zero.`});
+  else if (x.funding.hours < x.funding.expected * 0.9)
+    h.flags.push({level: "warn", text: `Phoenix ${sym} funding covers ${x.funding.hours} of ${x.funding.expected} test-window hours. Gaps use the window average.`});
+}
+
+async function loadReport(owner) {
+  const end = Math.floor(Date.now() / DAY) * DAY;
+  const [{rows, count, totalUsd}, list, markMap, solChart, btcChart] = await Promise.all([
+    owner ? readWallet(owner) : readExample(), markets(), marks(), chart("solana", end), chart("bitcoin", end)]);
+  if (!Array.isArray(list) || !list.length) throw Error("Phoenix directory unavailable.");
+  const refs = {SOL: solChart.prices, BTC: btcChart.prices}, refLast = {SOL: solChart.last, BTC: btcChart.last};
+  const refMarkets = {};
+  for (const name of REFS) {
+    const m = list.find(x => x.symbol === name && x.marketStatus === "active" && x.metadata?.coinGeckoId === REF_COINS[name]);
+    if (m) refMarkets[name] = {fee: m.takerFee, lot: 10 ** -(m.baseLotsDecimals ?? 0)};
+    else delete refs[name];
+  }
+  // Rows without a coin ID need no extra requests, so they are always classified.
+  // Priced analysis is limited to the largest MAX_ANALYZED holdings that have a coin ID.
+  let priced = 0;
+  const analyzed = [], skipped = [];
+  for (const row of rows) (!row.coin || priced++ < MAX_ANALYZED ? analyzed : skipped).push(row);
+  const ctx = {end, markets: list, marks: markMap, refs, refLast, refMarkets};
+  const holdings = await pool(analyzed, 4, row => analyze(row, ctx).catch(e => ({...row, kind: "none", reason: "Cannot be assessed: " + e.message, flags: [], checks: []})));
+  for (const row of skipped) holdings.push({...row, usd: row.value, kind: "none", reason: `Not analyzed. Only the ${MAX_ANALYZED} largest priced holdings are scanned.`, flags: [], checks: []});
+  const sol = refs.SOL ? refs.SOL.slice(-TEST - 1) : [];
+  let event = null;
+  for (let i = 1; i < sol.length; i++) {
+    const change = sol[i] / sol[i - 1] - 1;
+    if (!event || Math.abs(change) > Math.abs(event.change)) event = {index: i, from: end - (TEST - i + 1) * DAY, to: end - (TEST - i) * DAY, change};
+  }
+  return {source: owner ? "wallet" : "example", readAt: new Date().toISOString(), end,
+    fit: {start: end - (TEST + FIT) * DAY, end: end - TEST * DAY}, test: {start: end - TEST * DAY, end}, today: {start: end - FIT * DAY, end},
+    count, returned: rows.length, totalUsd, analyzed: analyzed.length, event, holdings};
 }
 export async function report(owner) {
   try {
-    if (!process.env.COINGECKO_API_KEY) throw Error("Live data requires a server-side CoinGecko Analyst key.");
-    return await cached("report:"+(owner||"example"), 45_000, () => loadReport(owner));
-  } catch(e) {
+    if (!process.env.COINGECKO_API_KEY) throw Error("Live data requires a server-side CoinGecko key.");
+    return await cached("report:" + (owner || "example"), 45_000, () => loadReport(owner));
+  } catch (e) {
     if (owner) throw e;
-    const saved=JSON.parse(await readFile(new URL("./sample.json",import.meta.url),"utf8"));
-    return {...saved, source:"snapshot", note:e.message};
+    const saved = JSON.parse(await readFile(new URL("./sample.json", import.meta.url), "utf8"));
+    return {...saved, source: "snapshot", note: e.message};
   }
 }

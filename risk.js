@@ -1,60 +1,361 @@
+// Pure risk math shared by the server and the browser. No network or file access.
 export const DAY = 86_400_000;
-export const TRAIN = 60;
-export const TEST = 14;
+export const FIT = 60;      // daily returns used to fit a proxy
+export const TEST = 14;     // later daily returns held out from every fit
+export const WINDOWS = 6;   // walk-forward windows, each FIT returns then TEST returns
+export const HISTORY = FIT + TEST * WINDOWS; // returns needed for every window
+export const STEPS = 20;    // coverage steps of 5%
 export const SOL_MINT = "11111111111111111111111111111111";
-export const JUP_MINT = "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN";
-const JUP_MARKET = "9vhQ2yo3b23vQ75iK7qQTRcVkqtpLjaWuphkZ2TQiYEE";
-const SOL_MARKET = "71Si24E4uc3oCaPbPZTozC1ptSNNqygjjebxSmErSsC2";
+export const WSOL_MINT = "So11111111111111111111111111111111111111112";
+export const REFS = ["SOL", "BTC"];
+export const REF_COINS = {SOL: "solana", BTC: "bitcoin"};
 
-export function route(row, markets) {
-  if (["usd-coin", "tether"].includes(row.coin)) return {kind: "Cash", reason: "Stablecoin excluded from SOL risk replay."};
-  if (!row.coin) return {kind: "Unavailable", reason: "CoinGecko has no verified coin ID for this mint."};
-  const live = markets.filter(m => m.marketStatus === "active");
-  const hits = live.filter(m => m.metadata?.coinGeckoId === row.coin);
-  const direct = hits.length === 1 && (
-    (row.coin === "solana" && row.mint === SOL_MINT && hits[0].marketPubkey === SOL_MARKET) ||
-    (row.coin === "jupiter-exchange-solana" && row.mint === JUP_MINT && hits[0].marketPubkey === JUP_MARKET)
-  );
-  if (direct) return {kind: "Direct", reason: "Active Phoenix market with verified mint and contract units.", market: hits[0].symbol};
-  if (hits.length) return {kind: "Unavailable", reason: "Market exists, but contract units or mint mapping are unverified."};
-  if (!live.some(m => m.marketPubkey === SOL_MARKET && m.metadata?.coinGeckoId === "solana"))
-    return {kind: "Unavailable", reason: "Active Phoenix SOL market unavailable."};
-  return {kind: "SOL proxy", reason: "No direct Phoenix market. Model a SOL short from historical returns.", market: "SOL"};
+export const RULES = {
+  minR2: 0.35,          // proxy needs this much fit-window variance explained
+  maxBeta: 3,           // and a positive beta no larger than this
+  minWalkVR: 0.3,       // median held-out variance removed across walk-forward windows
+  maxCostShare: 0.25,   // cost over the horizon at most this share of the risk removed
+  priceTolerance: 0.05, // Phoenix mark vs CoinGecko price times multiplier
+  minVolume: 25_000,    // median daily USD volume below this: cannot assess
+  warnVolume: 500_000,
+  maxStale: 0.25,       // share of unchanged daily prices: cannot assess above this
+  warnStale: 0.10,
+  jump: 0.5,            // single daily move flagged as noisy
+  warnReserve: 50_000   // onchain pool reserve in USD
+};
+
+export const STABLE = new Set(["usd-coin", "tether", "usds", "paypal-usd", "ethena-usde", "first-digital-usd", "usd1-wlfi", "dai", "global-dollar", "usdtb"]);
+const WELL_KNOWN = new Set(["SOL", "WSOL", "USDC", "USDT", "JUP", "BONK", "WIF", "JTO", "PYTH", "RAY", "ORCA", "BTC", "ETH", "JITOSOL", "MSOL"]);
+
+// Oldest-first run of consecutive UTC midnight values ending exactly at `end`.
+export function daily(points, end, need, positive = true) {
+  const map = new Map();
+  for (const [t, v] of Array.isArray(points) ? points : [])
+    if (Number.isSafeInteger(t) && t % DAY === 0 && Number.isFinite(v) && (positive ? v > 0 : v >= 0)) map.set(t, v);
+  const out = [];
+  for (let i = 0; i <= need; i++) {
+    const v = map.get(end - i * DAY);
+    if (v === undefined) break;
+    out.push(v);
+  }
+  return out.reverse();
 }
 
-export function closes(points, end) {
-  const dates = new Map(points.filter(([t,p]) => Number.isSafeInteger(t) && t % DAY === 0 && Number.isFinite(p) && p > 0));
-  return Array.from({length: TRAIN + TEST + 1}, (_, i) => {
-    const p = dates.get(end - (TRAIN + TEST - i) * DAY);
-    if (!p) throw Error("Missing a UTC daily price. Replay unavailable.");
-    return p;
-  });
+// Split oldest-first daily prices ending today into the fit window, the held-out test window that
+// follows it, and today's fit window. fit and test share one boundary price; no test return is in fit.
+export function split(prices) {
+  const n = prices.length;
+  if (n < FIT + TEST + 1) throw Error("Not enough history for one fit and test.");
+  return {fit: prices.slice(n - TEST - 1 - FIT, n - TEST), test: prices.slice(n - TEST - 1), today: prices.slice(n - FIT - 1)};
 }
 
-function returns(prices) { return prices.slice(1).map((p,i) => p / prices[i] - 1); }
-const mean = xs => xs.reduce((a,b) => a+b, 0) / xs.length;
-function regression(asset, sol) {
-  const x = returns(sol.slice(0, TRAIN+1)), y = returns(asset.slice(0, TRAIN+1));
+export const returns = prices => prices.slice(1).map((p, i) => p / prices[i] - 1);
+const mean = xs => xs.reduce((a, b) => a + b, 0) / xs.length;
+const median = xs => { const s = [...xs].sort((a, b) => a - b); return s.length ? (s.length % 2 ? s[(s.length - 1) / 2] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2) : NaN; };
+export const rms = xs => xs.length ? Math.sqrt(mean(xs.map(x => x * x))) : 0;
+
+// Ordinary least squares of asset returns on reference returns over one window of prices.
+export function fit(asset, ref) {
+  if (asset.length !== ref.length || asset.length < 3) throw Error("Fit needs two equal price windows.");
+  const y = returns(asset), x = returns(ref);
   const mx = mean(x), my = mean(y);
-  const cov = mean(x.map((n,i) => (n-mx)*(y[i]-my)));
-  const vx = mean(x.map(n => (n-mx)**2)), vy = mean(y.map(n => (n-my)**2));
-  return {beta: vx > 0 ? cov/vx : 0, r2: vx*vy > 0 ? cov**2/(vx*vy) : 0};
+  const cov = mean(x.map((v, i) => (v - mx) * (y[i] - my)));
+  const vx = mean(x.map(v => (v - mx) ** 2)), vy = mean(y.map(v => (v - my) ** 2));
+  return {beta: vx > 0 ? cov / vx : 0, r2: vx * vy > 0 ? cov ** 2 / (vx * vy) : 0, sigma: Math.sqrt(vy), n: y.length};
+}
+export const qualifies = (f, rules = RULES) => f.beta > 0 && f.beta <= rules.maxBeta && f.r2 >= rules.minR2;
+
+// Pick SOL or BTC by fit-window R squared. `refs` maps name to a price window of equal length.
+export function pickProxy(asset, refs) {
+  let best = null;
+  for (const name of REFS) {
+    if (!refs[name]) continue;
+    const f = {ref: name, ...fit(asset, refs[name])};
+    if (!best || f.r2 > best.r2) best = f;
+  }
+  return best;
 }
 
-// Point-in-time experiment. Hold today's selected token quantity fixed over historical dates.
-export function replay(asset, sol, units, kind) {
-  const {beta, r2} = kind === "Direct" ? {beta: 1, r2: 1} : regression(asset, sol);
-  const tradable = kind === "Direct" || (beta > 0 && beta <= 3 && r2 >= 0.35);
-  const hedge = kind === "Direct" ? asset : sol;
-  const hedgeUnits = tradable ? units * asset[TRAIN] * beta / hedge[TRAIN] : 0;
-  return {
-    beta, r2, tradable, hedgeUnits, startNotional: hedgeUnits * hedge[TRAIN],
-    path: asset.slice(TRAIN).map((price,i) => {
-      const hedgePrice = hedge[TRAIN+i];
-      return {
-        spot: units*(price-asset[TRAIN]), hedge: hedgeUnits*(hedge[TRAIN]-hedgePrice),
-        exitNotional: hedgeUnits*hedgePrice
-      };
-    })
+// Data quality from the latest FIT + TEST window. Returns flags; "block" means cannot be assessed.
+export function quality(prices, volumes, reserve, rules = RULES) {
+  const flags = [];
+  const need = FIT + TEST + 1;
+  if (prices.length < need) {
+    flags.push({level: "block", text: `Only ${prices.length} consecutive daily prices. One fit and test needs ${need}.`});
+    return flags;
+  }
+  const window = prices.slice(-need), r = returns(window);
+  const stale = r.filter(x => x === 0).length / r.length;
+  if (stale > rules.maxStale) flags.push({level: "block", text: `${Math.round(stale * 100)}% of daily prices did not change. The price series is stale.`});
+  else if (stale > rules.warnStale) flags.push({level: "warn", text: `${Math.round(stale * 100)}% of daily prices did not change.`});
+  const vol = volumes.slice(-need);
+  if (vol.length >= FIT) {
+    const m = median(vol);
+    if (m < rules.minVolume) flags.push({level: "block", text: `Median daily volume ${usd(m)}. Too thin for a reliable price history.`});
+    else if (m < rules.warnVolume) flags.push({level: "warn", text: `Median daily volume ${usd(m)}. Prices may be noisy.`});
+  } else flags.push({level: "warn", text: "Daily volume history is incomplete."});
+  const big = Math.max(...r.map(Math.abs));
+  if (big > rules.jump) flags.push({level: "warn", text: `A single daily move of ${Math.round(big * 100)}%. Beta may be distorted.`});
+  if (Number.isFinite(reserve) && reserve < rules.warnReserve) flags.push({level: "warn", text: `Onchain pool reserve ${usd(reserve)}. Selling the token itself may cost more than any hedge.`});
+  return flags;
+}
+const usd = n => (n < 0 ? "-$" : "$") + Math.abs(n).toLocaleString("en-US", Math.abs(n) < 100 ? {minimumFractionDigits: 2, maximumFractionDigits: 2} : {maximumFractionDigits: 0});
+const costPhrase = n => n >= 0 ? `for about ${usd(n)}` : `while earning about ${usd(-n)} after fees`;
+
+// Contract multiplier from the Phoenix symbol and description. kBONK tracks 1000 BONK.
+export function multiplier(market) {
+  const bySymbol = /^k[A-Z0-9]+$/.test(market.symbol) ? 1000 : 1;
+  const m = /tracks the value of ([\d,]+) units/i.exec(market.metadata?.description || "");
+  const byText = m ? Number(m[1].replace(/,/g, "")) : null;
+  return {value: bySymbol, agrees: byText === null || byText === bySymbol, stated: byText};
+}
+
+// Classify one holding. ctx: markets (Phoenix list), marks (symbol to mark price),
+// info (CoinGecko Solana platform {mint, decimals} or null), price (CoinGecko USD).
+// Kinds: direct (verified one-to-one contract), stock (same-ticker stock perp, ratio unverified),
+// proxy (SOL or BTC beta hedge only), cash (verified stablecoin), none (cannot be assessed).
+export function classify(row, ctx) {
+  const checks = [], flags = [];
+  const check = (label, ok, detail) => { checks.push({label, ok: !!ok, detail}); return !!ok; };
+  const symbol = String(row.symbol || "").toUpperCase();
+  if (!row.coin) {
+    if (WELL_KNOWN.has(symbol)) {
+      flags.push({level: "block", text: `Possible imitation token. It uses the ${row.symbol} symbol, but CoinGecko does not recognize this mint.`});
+      return {kind: "none", checks, flags, reason: `Unverified token using the ${row.symbol} symbol. CoinGecko does not recognize this mint.`};
+    }
+    return {kind: "none", checks, flags, reason: "CoinGecko has no coin ID for this mint. No price history to assess."};
+  }
+  const native = row.mint === SOL_MINT || row.mint === WSOL_MINT;
+  const coin = native ? "solana" : row.coin;
+  const mintOk = check("Mint matches CoinGecko's Solana contract", native || (ctx.info?.mint && ctx.info.mint === row.mint),
+    native ? "Native SOL or wrapped SOL" : ctx.info?.mint ? `CoinGecko lists ${ctx.info.mint}` : "No Solana contract listed for this coin ID");
+  if (STABLE.has(row.coin)) {
+    if (mintOk) return {kind: "cash", checks, flags, reason: "Verified stablecoin mint. Excluded from price-risk hedging."};
+    flags.push({level: "block", text: `Mint is not the ${row.symbol} contract that CoinGecko lists. Treat as unverified.`});
+    return {kind: "none", checks, flags, reason: `Unverified ${row.symbol}: this mint differs from the contract CoinGecko lists for ${row.coin}.`};
+  }
+  const decOk = native ? row.decimals === 9 : Number.isInteger(ctx.info?.decimals) && ctx.info.decimals === row.decimals;
+  const rawOk = row.raw == null || Math.abs(Number(row.raw) / 10 ** row.decimals - row.units) <= Math.max(1e-9, row.units * 1e-9);
+  check("Token decimals agree", decOk && rawOk, `Wallet ${row.decimals ?? "unknown"}, CoinGecko ${native ? 9 : ctx.info?.decimals ?? "unknown"}${rawOk ? "" : ", raw balance disagrees"}`);
+  const priceCheck = (sym, mult) => {
+    const mark = ctx.marks?.get(sym);
+    const ratio = mark && ctx.price ? mark / (ctx.price * mult) : NaN;
+    return check("Phoenix mark matches CoinGecko price", Number.isFinite(ratio) && Math.abs(ratio - 1) <= RULES.priceTolerance,
+      Number.isFinite(ratio) ? `Mark ${mark} vs ${(ctx.price * mult).toPrecision(6)} expected (${((ratio - 1) * 100).toFixed(2)}%)` : "Mark or price unavailable");
   };
+  const marketOf = (m, mult, contracts, lot) => ({symbol: m.symbol, multiplier: mult, lot, contracts, fee: m.takerFee, isolatedOnly: !!m.isolatedOnly,
+    maxContracts: (m.leverageTiers?.[0]?.maxSizeBaseLots ?? Infinity) * lot});
+  const tooSmall = lot => `Too small to hedge directly: below one Phoenix lot (${lot}).`;
+  const hits = (ctx.markets || []).filter(m => m.metadata?.coinGeckoId === coin);
+  if (!hits.length) {
+    // xStocks: the token symbol is the Phoenix stock perp symbol plus "x". The perp tracks one share.
+    const stock = (ctx.markets || []).find(m => m.metadata?.assetClass === "equities" && m.symbol + "x" === row.symbol);
+    if (!stock) return {kind: "proxy", coin, checks, flags, reason: "No Phoenix market for this asset. Only a SOL or BTC proxy can be modeled."};
+    let ok = check("Same-ticker Phoenix stock perp", true, `${stock.symbol} tracks one share`);
+    ok = check("Market status active", stock.marketStatus === "active", stock.marketStatus) && ok;
+    ok = priceCheck(stock.symbol, 1) && ok;
+    check("Token to share ratio verified onchain", false, "Not read. A tokenized stock can carry a share multiplier.");
+    const lot = 10 ** -(stock.baseLotsDecimals ?? 0), contracts = roundLots(row.units, lot);
+    ok = check("Position is at least one Phoenix lot", contracts > 0, `1 lot = ${lot} ${stock.symbol}`) && ok;
+    if (ok) return {kind: "stock", coin, checks, flags, market: marketOf(stock, 1, contracts, lot),
+      reason: `Phoenix ${stock.symbol} perp tracks one share and its price matches today, but the token to share ratio is not verified onchain. Needs verification before use as a direct hedge.`};
+    return {kind: "proxy", coin, checks, flags, reason: contracts > 0
+      ? `Phoenix lists a ${stock.symbol} stock perp, but its checks failed. Only a SOL or BTC proxy is modeled.` : tooSmall(lot)};
+  }
+  const m = hits[0];
+  let ok = check("One Phoenix market for this coin ID", hits.length === 1, hits.map(h => h.symbol).join(", "));
+  ok = check("Market status active", m.marketStatus === "active", m.marketStatus) && ok;
+  ok = check("Crypto contract, not a tokenized stock or commodity", m.metadata?.assetClass === "crypto", m.metadata?.assetClass || "unknown class") && ok;
+  const mult = multiplier(m);
+  ok = check("Contract multiplier", mult.agrees, `1 ${m.symbol} = ${mult.value} ${row.symbol}${mult.stated === null ? " (from symbol)" : " (stated in description)"}`) && ok;
+  ok = priceCheck(m.symbol, mult.value) && ok;
+  const lot = 10 ** -(m.baseLotsDecimals ?? 0);
+  const contracts = roundLots(row.units / mult.value, lot);
+  const lotOk = check("Position is at least one Phoenix lot", contracts > 0, `1 lot = ${lot} ${m.symbol}`);
+  if (ok && lotOk && checks.every(c => c.ok))
+    return {kind: "direct", coin, checks, flags, market: marketOf(m, mult.value, contracts, lot), reason: `Verified one-to-one Phoenix ${m.symbol} contract.`};
+  const failed = checks.filter(c => !c.ok).map(c => c.label.toLowerCase());
+  if (ok && !lotOk) return {kind: "proxy", coin, checks, flags, reason: tooSmall(`${lot} ${m.symbol}`)};
+  return {kind: "proxy", coin, checks, flags, reason: `Phoenix lists ${m.symbol}, but these checks failed: ${failed.join("; ")}. Only a proxy can be modeled.`};
+}
+
+// Round a size down to whole Phoenix base lots without floating point residue.
+export function roundLots(qty, lot) {
+  if (!(qty > 0) || !(lot > 0)) return 0;
+  const digits = Math.max(0, Math.round(-Math.log10(lot)));
+  return Number((Math.floor(qty / lot + 1e-9) * lot).toFixed(digits));
+}
+
+// Average fill versus mid for `qty` against one side of a book, in basis points. Null if too thin.
+export function impact(levels, mid, qty) {
+  if (!(qty > 0)) return 0;
+  let got = 0, value = 0;
+  for (const [p, q] of levels) {
+    const take = Math.min(q, qty - got);
+    got += take; value += take * p;
+    if (got >= qty * (1 - 1e-9)) break;
+  }
+  if (got < qty * (1 - 1e-9)) return null;
+  return Math.abs(value / got - mid) / mid * 1e4;
+}
+// Entry (sell into bids) and exit (buy from asks) impact at each 5% coverage step of `qty`.
+export function bookSteps(book, qty) {
+  if (!book?.bids?.length || !book?.asks?.length) return null;
+  const mid = (book.bids[0][0] + book.asks[0][0]) / 2;
+  const step = k => qty * k / STEPS;
+  return {mid, entry: Array.from({length: STEPS}, (_, i) => impact(book.bids, mid, step(i + 1))),
+    exit: Array.from({length: STEPS}, (_, i) => impact(book.asks, mid, step(i + 1)))};
+}
+
+// Hourly Phoenix funding (percent per hour, positive means longs pay shorts) summed per UTC day.
+export function dailyFunding(rates, start, days) {
+  const sums = Array(days).fill(0), counts = Array(days).fill(0);
+  for (const r of Array.isArray(rates) ? rates : []) {
+    const t = r.timestamp < 1e12 ? r.timestamp * 1000 : r.timestamp;
+    const pct = Number(r.fundingRatePercentage);
+    const d = Math.floor((t - start) / DAY);
+    if (d >= 0 && d < days && Number.isFinite(pct)) { sums[d] += pct / 100; counts[d]++; }
+  }
+  const hours = counts.reduce((a, b) => a + b, 0);
+  const avg = hours ? sums.reduce((a, b) => a + b, 0) / hours : 0;
+  // Fill missing hours with the window's hourly average so a gap does not read as zero funding.
+  const perDay = sums.map((s, i) => s + (24 - Math.min(24, counts[i])) * avg);
+  return {perDay, hours, expected: days * 24, annual: avg * 24 * 365};
+}
+
+// Static hedge over the held-out window. Prices are TEST + 1 daily closes. qty is in hedge units.
+export function replay(spot, hedge, units, qty) {
+  return {
+    spot: spot.map(p => units * (p - spot[0])),
+    hedge: hedge.map(p => qty * (hedge[0] - p)),
+    notionals: hedge.map(p => qty * p)
+  };
+}
+
+// Trading and funding cost of one replayed hedge leg at coverage c (0 to 1). Positive numbers are costs.
+// leg: {fee, book:{entry,exit}, notionals:[TEST + 1 daily values at full coverage], funding:{perDay}}.
+export function legCost(leg, c) {
+  const n = leg.notionals;
+  if (c <= 0) return {trade: 0, funding: 0, total: 0, fillable: true, path: n.map(() => 0)};
+  const k = Math.min(STEPS, Math.max(1, Math.round(c * STEPS))) - 1;
+  const inBps = leg.book?.entry?.[k], outBps = leg.book?.exit?.[k];
+  const entry = n[0] * c * (leg.fee + (inBps ?? 0) / 1e4);
+  const exit = n.at(-1) * c * (leg.fee + (outBps ?? 0) / 1e4);
+  // A short receives funding when the rate is positive, so its cost is minus rate times notional.
+  const path = [entry];
+  for (let i = 1; i < n.length; i++) path.push(path[i - 1] - (leg.funding?.perDay?.[i - 1] ?? 0) * n[i - 1] * c);
+  const funding = path.at(-1) - entry;
+  path[path.length - 1] += exit;
+  return {trade: entry + exit, funding, total: path.at(-1), fillable: inBps != null && outBps != null, path};
+}
+
+// Expected cost over the next TEST days from today's book and a daily funding rate.
+export function forwardCost(leg, c) {
+  if (c <= 0) return {trade: 0, funding: 0, total: 0, fillable: true};
+  const k = Math.min(STEPS, Math.max(1, Math.round(c * STEPS))) - 1;
+  const inBps = leg.book?.entry?.[k], outBps = leg.book?.exit?.[k];
+  const n = leg.notional * c;
+  const trade = n * (2 * leg.fee + ((inBps ?? 0) + (outBps ?? 0)) / 1e4);
+  const funding = -leg.dailyRate * TEST * n;
+  return {trade, funding, total: trade + funding, fillable: inBps != null && outBps != null};
+}
+
+// One-sigma price risk over TEST days left after hedging fraction c.
+// A direct hedge scales risk by (1 - c). A proxy leaves sigma * sqrt(1 - R2 * (2c - c^2)).
+export function residual(risk, kind, r2, c) {
+  if (kind === "direct") return risk * Math.abs(1 - c);
+  return risk * Math.sqrt(Math.max(0, 1 - r2 * (2 * c - c * c)));
+}
+
+// Walk-forward evaluation: fit on FIT returns, test the fixed hedge on the next TEST returns.
+// asset and refs are oldest-first daily prices ending on the same date. Window 0 is the latest.
+export function walkForward(asset, refs, units, windows = WINDOWS) {
+  const out = [];
+  for (let w = 0; w < windows; w++) {
+    const endIx = asset.length - 1 - w * TEST, fitEnd = endIx - TEST, fitStart = fitEnd - FIT;
+    if (fitStart < 0) break;
+    const slice = (xs, a, b) => xs.slice(xs.length - asset.length + a, xs.length - asset.length + b + 1);
+    const fitRefs = {};
+    for (const name of REFS) if (refs[name] && refs[name].length >= asset.length) fitRefs[name] = slice(refs[name], fitStart, fitEnd);
+    const f = pickProxy(asset.slice(fitStart, fitEnd + 1), fitRefs);
+    if (!f) break;
+    const spot = asset.slice(fitEnd, endIx + 1), ref = slice(refs[f.ref], fitEnd, endIx);
+    const qty = units * spot[0] * f.beta / ref[0];
+    const r = replay(spot, ref, units, qty);
+    const dSpot = r.spot.slice(1).map((v, i) => v - r.spot[i]);
+    const dHedged = r.spot.slice(1).map((v, i) => v + r.hedge[i + 1] - r.spot[i] - r.hedge[i]);
+    const vr = 1 - dHedged.reduce((a, x) => a + x * x, 0) / (dSpot.reduce((a, x) => a + x * x, 0) || 1);
+    out.push({window: w, fitEndIx: fitEnd, endIx, ref: f.ref, beta: f.beta, r2: f.r2, qualifies: qualifies(f), vr,
+      unhedged: r.spot.at(-1), hedged: r.spot.at(-1) + r.hedge.at(-1)});
+  }
+  return out;
+}
+export const medianVR = walk => median(walk.map(w => w.vr));
+
+// Decide whether a hedge is worth it. `at` is "today" or "replay" (data known at the fit end only).
+export function decide(h, c, rules = RULES, at = "today") {
+  const options = {};
+  const base = h.stats?.[at];
+  if (!base || !(c > 0)) return {choice: null, options, text: c > 0 ? "Not assessed." : "Coverage is 0%. No hedge modeled."};
+  const risk = base.usd * base.sigma * Math.sqrt(TEST);
+  const walk = (h.walk || []).filter(w => at === "today" ? true : w.window > 0);
+  for (const kind of ["direct", "proxy"]) {
+    const leg = h[kind]?.[at];
+    if (!leg) continue;
+    const why = [];
+    if (leg.unverified) why.push("the token to share ratio is not verified");
+    if (kind === "proxy") {
+      if (!qualifies(leg, rules)) why.push(`weak fit with ${leg.ref} (beta ${leg.beta.toFixed(2)}, R² ${leg.r2.toFixed(2)})`);
+      const vr = medianVR(walk);
+      if (walk.length >= 2 && !(vr >= rules.minWalkVR)) why.push(`held-out tests removed a median ${Math.round(vr * 100)}% of variance`);
+    }
+    const cost = forwardCost(leg, c);
+    if (!cost.fillable) why.push(`the Phoenix ${leg.instrument} book cannot fill ${usd(leg.notional * c)}`);
+    const left = residual(risk, kind, leg.r2 ?? 1, c), removed = risk - left;
+    if (cost.fillable && cost.total > rules.maxCostShare * removed)
+      why.push(`expected ${TEST}-day cost ${usd(cost.total)} is ${removed > 0 ? Math.round(cost.total / removed * 100) : "over 100"}% of the ${usd(removed)} risk it removes (limit ${Math.round(rules.maxCostShare * 100)}%)`);
+    options[kind] = {ok: why.length === 0, why, cost, risk, left, removed, score: removed - cost.total / rules.maxCostShare};
+  }
+  const good = Object.entries(options).filter(([, o]) => o.ok).sort((a, b) => b[1].score - a[1].score);
+  const name = kind => kind === "direct" ? "Direct" : (h.proxy?.[at]?.ref || "") + " proxy";
+  const others = chosen => Object.entries(options).filter(([k]) => k !== chosen).map(([k, o]) => o.ok
+    ? ` ${name(k)} would remove ${usd(o.removed)} ${costPhrase(o.cost.total)}, a lower score under the cost rule.`
+    : ` ${name(k)} rejected: ${o.why.join("; ")}.`).join("");
+  if (good.length) {
+    const [kind, o] = good[0];
+    return {choice: kind, options, text: `${name(kind)} hedge removes about ${usd(o.removed)} of ${usd(risk)} one-sigma ${TEST}-day risk ${costPhrase(o.cost.total)}.${others(kind)}`};
+  }
+  if (!Object.keys(options).length) return {choice: null, options, text: h.reason || "No hedge route."};
+  return {choice: "none", options, text: `No hedge is attractive.${others(null)}`};
+}
+
+// Combine holdings into wallet strategies over the held-out window at coverage c.
+export function strategies(holdings, c, rules = RULES) {
+  const assessed = holdings.filter(h => h.path);
+  const len = assessed[0]?.path.spot.length || TEST + 1;
+  const plans = [
+    {id: "none", label: "No hedge", pick: () => null},
+    {id: "direct", label: "Direct only", pick: h => h.direct?.replay && !h.direct.replay.unverified ? "direct" : null},
+    {id: "proxy", label: "Proxy only", pick: h => h.proxy?.replay && qualifies(h.proxy.replay, rules) ? "proxy" : null},
+    {id: "rule", label: "Rule-based choice", pick: h => { const d = decide(h, c, rules, "replay").choice; return d === "direct" || d === "proxy" ? d : null; }}
+  ];
+  return plans.map(plan => {
+    const path = Array(len).fill(0);
+    let cost = 0, trade = 0, funding = 0, hedged = 0, open = 0;
+    for (const h of assessed) {
+      const kind = c > 0 ? plan.pick(h) : null;
+      for (let i = 0; i < len; i++) path[i] += h.path.spot[i];
+      if (!kind) { open += h.stats?.replay?.usd || 0; continue; }
+      const leg = h[kind].replay, lc = legCost(leg, c);
+      // A hedge the Phoenix book cannot fill at this size is not counted as placed.
+      if (!lc.fillable) { open += h.stats?.replay?.usd || 0; continue; }
+      hedged += h.stats?.replay?.usd || 0;
+      for (let i = 0; i < len; i++) path[i] += c * leg.path[i] - lc.path[i];
+      cost += lc.total; trade += lc.trade; funding += lc.funding;
+    }
+    const daily = path.slice(1).map((v, i) => v - path[i]);
+    const unassessed = holdings.filter(h => !h.path && h.kind !== "cash").reduce((a, h) => a + (h.usd || 0), 0);
+    return {id: plan.id, label: plan.label, path, end: path.at(-1), rms: rms(daily), worst: Math.min(0, ...daily), daily,
+      cost, trade, funding, hedged, open, unassessed};
+  });
 }

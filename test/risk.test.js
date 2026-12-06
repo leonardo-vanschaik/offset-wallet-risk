@@ -1,29 +1,181 @@
-import test from 'node:test';
-import assert from 'node:assert/strict';
-import {DAY, TRAIN, TEST, closes, replay, route, SOL_MINT} from '../risk.js';
-const sol={symbol:"SOL",metadata:{coinGeckoId:"solana"},marketStatus:"active",marketPubkey:"71Si24E4uc3oCaPbPZTozC1ptSNNqygjjebxSmErSsC2"};
-const path = Array.from({length:TRAIN+TEST+1},(_,i)=>90+i+2*Math.sin(i));
-test("verified direct, distinct mint, proxy, unpriced and stable assets",()=>{
-  assert.equal(route({coin:"solana",mint:SOL_MINT},[sol]).kind,"Direct");
-  assert.equal(route({coin:"solana",mint:"other"},[sol]).kind,"Unavailable");
-  assert.equal(route({coin:"dogwifcoin"},[sol]).kind,"SOL proxy");
-  assert.equal(route({coin:null},[sol]).kind,"Unavailable");
-  assert.equal(route({coin:"usd-coin"},[sol]).kind,"Cash");
-  assert.equal(route({coin:"dogwifcoin"},[]).kind,"Unavailable");
+import test from "node:test";
+import assert from "node:assert/strict";
+import {bookSteps, classify, DAY, daily, dailyFunding, decide, FIT, fit, forwardCost, impact, legCost, multiplier, quality,
+  replay, residual, roundLots, RULES, SOL_MINT, split, STEPS, strategies, TEST, walkForward} from "../risk.js";
+
+const JUP_MINT = "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN";
+const market = (symbol, coin, extra = {}) => ({symbol, marketStatus: "active", baseLotsDecimals: 2, takerFee: 0.00035,
+  leverageTiers: [{maxSizeBaseLots: 1e9}], metadata: {coinGeckoId: coin, assetClass: "crypto", description: ""}, ...extra});
+const SOL = market("SOL", "solana");
+const JUP = market("JUP", "jupiter-exchange-solana", {baseLotsDecimals: 0});
+const KBONK = market("kBONK", "bonk", {baseLotsDecimals: -2, metadata: {coinGeckoId: "bonk", assetClass: "crypto", description: "kBONK tracks the value of 1000 units of BONK."}});
+const TSLA = market("TSLA", null, {baseLotsDecimals: 3, metadata: {coinGeckoId: null, assetClass: "equities"}});
+const markets = [SOL, JUP, KBONK, TSLA];
+const marks = new Map([["SOL", 56], ["JUP", 0.19], ["kBONK", 0.0017], ["TSLA", 410], ["NEW", 2]]);
+const jupRow = {symbol: "JUP", mint: JUP_MINT, coin: "jupiter-exchange-solana", units: 2300, decimals: 6, raw: "2300000000"};
+const jupCtx = {markets, marks, info: {mint: JUP_MINT, decimals: 6}, price: 0.19};
+
+test("classification: verified direct markets by mint, decimals, multiplier, status, price and lot", () => {
+  const sol = classify({symbol: "SOL", mint: SOL_MINT, coin: "solana", units: 8, decimals: 9}, {markets, marks, price: 56});
+  assert.equal(sol.kind, "direct"); assert.equal(sol.market.contracts, 8);
+  const jup = classify(jupRow, jupCtx);
+  assert.equal(jup.kind, "direct"); assert.ok(jup.checks.every(c => c.ok));
+  const bonk = classify({symbol: "Bonk", mint: "Dez", coin: "bonk", units: 150_000_000, decimals: 5}, {markets, marks, info: {mint: "Dez", decimals: 5}, price: 0.0000017});
+  assert.equal(bonk.kind, "direct"); assert.equal(bonk.market.multiplier, 1000); assert.equal(bonk.market.contracts, 150_000);
+  assert.deepEqual(multiplier(KBONK), {value: 1000, agrees: true, stated: 1000});
 });
-test("held-out prices cannot influence a fitted proxy or initial hedge size",()=>{
-  const one=replay(path,path,15,"SOL proxy");
-  const moved=path.map((p,i)=>i>TRAIN?p*.2:p);
-  const two=replay(moved,path,15,"SOL proxy");
-  assert.equal(one.beta,two.beta);assert.equal(one.hedgeUnits,two.hedgeUnits);
-  assert.ok(one.tradable);assert.ok(two.path.at(-1).spot+two.path.at(-1).hedge < -100);
+
+test("classification: a new market in the live list qualifies without code changes", () => {
+  const list = [...markets, market("NEW", "new-coin")];
+  const row = {symbol: "NEW", mint: "NewMint", coin: "new-coin", units: 10, decimals: 6};
+  assert.equal(classify(row, {markets, marks, info: {mint: "NewMint", decimals: 6}, price: 2}).kind, "proxy");
+  assert.equal(classify(row, {markets: list, marks, info: {mint: "NewMint", decimals: 6}, price: 2}).kind, "direct");
 });
-test("direct paper hedge and flat training history",()=>{
-  const m=replay(path,path,4,"Direct");assert.equal(m.hedgeUnits,4);
-  assert.equal(m.path.at(-1).spot+m.path.at(-1).hedge,0);
-  assert.equal(replay(path,path.map(()=>1),4,"SOL proxy").tradable,false);
+
+test("classification: failed checks fall back to a proxy and say why", () => {
+  assert.equal(classify({...jupRow, mint: "OtherMint"}, jupCtx).kind, "proxy");
+  assert.equal(classify({...jupRow, decimals: 9, raw: null}, jupCtx).kind, "proxy");
+  assert.equal(classify(jupRow, {...jupCtx, price: 0.5}).kind, "proxy");
+  assert.equal(classify(jupRow, {...jupCtx, markets: [market("JUP", "jupiter-exchange-solana", {marketStatus: "paused"})]}).kind, "proxy");
+  assert.equal(classify(jupRow, {...jupCtx, markets: [JUP, market("JUP2", "jupiter-exchange-solana")]}).kind, "proxy");
+  assert.equal(classify(jupRow, {...jupCtx, markets: [market("JUP", "jupiter-exchange-solana", {metadata: {coinGeckoId: "jupiter-exchange-solana", assetClass: "equities"}})]}).kind, "proxy");
+  const wrong = market("kJUP", "jupiter-exchange-solana", {metadata: {coinGeckoId: "jupiter-exchange-solana", assetClass: "crypto", description: "tracks the value of 100 units"}});
+  assert.match(classify(jupRow, {...jupCtx, markets: [wrong]}).reason, /contract multiplier/);
+  const tiny = classify({symbol: "SOL", mint: SOL_MINT, coin: "solana", units: 0.000006, decimals: 9}, {markets, marks, price: 56});
+  assert.equal(tiny.kind, "proxy"); assert.match(tiny.reason, /Too small to hedge/);
+  assert.equal(classify({symbol: "WIF", mint: "Wif", coin: "dogwifcoin", units: 9, decimals: 6}, {markets, marks, info: {mint: "Wif", decimals: 6}, price: 1}).kind, "proxy");
 });
-test("missing dates refuse the replay",()=>{
-  const days=path.map((p,i)=>[DAY*i,p]);const last=days.at(-1)[0];
-  assert.deepEqual(closes(days,last),path);assert.throws(()=>closes(days.slice(1),last),/Missing/);
+
+test("classification: unknown, imitation, stablecoin and tokenized stock rows", () => {
+  const unknown = classify({symbol: "ABC", mint: "x", coin: null, units: 5}, {markets});
+  assert.equal(unknown.kind, "none"); assert.equal(unknown.flags.length, 0);
+  const fake = classify({symbol: "USDC", mint: "52PY", coin: null, units: 595126}, {markets});
+  assert.equal(fake.kind, "none"); assert.equal(fake.flags[0].level, "block"); assert.match(fake.flags[0].text, /imitation/);
+  const usdc = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+  assert.equal(classify({symbol: "USDC", mint: usdc, coin: "usd-coin", units: 5, decimals: 6}, {markets, info: {mint: usdc, decimals: 6}}).kind, "cash");
+  assert.equal(classify({symbol: "USDC", mint: "bad", coin: "usd-coin", units: 5, decimals: 6}, {markets, info: {mint: usdc, decimals: 6}}).kind, "none");
+  const tsla = classify({symbol: "TSLAx", mint: "Xs", coin: "tesla-xstock", units: 2, decimals: 8}, {markets, marks, info: {mint: "Xs", decimals: 8}, price: 409});
+  assert.equal(tsla.kind, "stock"); assert.ok(tsla.checks.some(c => !c.ok && /share ratio/.test(c.label)));
+  assert.equal(classify({symbol: "TSLAx", mint: "Xs", coin: "tesla-xstock", units: 2, decimals: 8}, {markets, marks, info: {mint: "Xs", decimals: 8}, price: 300}).kind, "proxy");
+  assert.equal(roundLots(10.290000000000001, 0.01), 10.29); assert.equal(roundLots(0.004, 0.01), 0);
+});
+
+// Two deterministic return series: asset = 1.5 x reference plus a small wobble.
+const N = FIT + TEST * 6 + 1;
+const ref = [100], asset = [10];
+for (let i = 1; i < N; i++) { const r = 0.03 * Math.sin(i * 1.7) + 0.01 * Math.cos(i * 0.3); ref.push(ref[i - 1] * (1 + r)); asset.push(asset[i - 1] * (1 + 1.5 * r + 0.004 * Math.sin(i * 5.1))); }
+
+test("fit and evaluation windows are distinct and held-out prices never change the fit", () => {
+  const w = split(asset);
+  assert.equal(w.fit.length, FIT + 1); assert.equal(w.test.length, TEST + 1);
+  assert.equal(w.fit.at(-1), w.test[0], "fit ends where the test starts");
+  assert.equal(w.fit.at(-1), asset[asset.length - 1 - TEST]);
+  const before = fit(w.fit, split(ref).fit);
+  assert.ok(Math.abs(before.beta - 1.5) < 0.1 && before.r2 > 0.9);
+  const shocked = asset.map((p, i) => i > asset.length - 1 - TEST ? p * 0.2 : p);
+  assert.deepEqual(fit(split(shocked).fit, split(ref).fit), before);
+  const a = walkForward(asset, {SOL: ref}, 100), b = walkForward(shocked, {SOL: ref}, 100);
+  assert.equal(a.length, 6); assert.equal(a[0].beta, b[0].beta, "latest window fit ignores its own test days");
+  assert.deepEqual(a.slice(1), b.slice(1), "earlier windows end before the shock");
+  assert.ok(a[0].vr > 0.8 && b[0].vr < 0, "the shocked window shows the proxy doing poorly");
+  assert.throws(() => split(asset.slice(0, FIT + TEST)), /Not enough history/);
+});
+
+test("replay: a static hedge sized at the fit end, with spot and hedge legs", () => {
+  const r = replay([10, 11, 9], [100, 105, 95], 100, 15);
+  assert.deepEqual(r.spot, [0, 100, -100]); assert.deepEqual(r.hedge, [0, -75, 75]); assert.deepEqual(r.notionals, [1500, 1575, 1425]);
+});
+
+test("cost math: book impact, fees, funding sign and expected cost", () => {
+  const book = {bids: [[99, 10], [98, 10]], asks: [[101, 10], [102, 10]]};
+  assert.equal(impact(book.bids, 100, 10), 100);         // all at 99: 1% under mid
+  assert.equal(impact(book.bids, 100, 20), 150);         // average 98.5
+  assert.equal(impact(book.bids, 100, 21), null);        // not enough depth
+  const steps = bookSteps(book, 20);
+  assert.equal(steps.entry.length, STEPS); assert.equal(steps.entry.at(-1), 150); assert.equal(steps.exit.at(-1), 150);
+  assert.equal(bookSteps(book, 40).entry.at(-1), null);
+  const leg = {fee: 0.001, book: {entry: Array(STEPS).fill(10), exit: Array(STEPS).fill(20)}, notionals: [1000, 1000, 2000], funding: {perDay: [0.001, -0.002]}};
+  const full = legCost(leg, 1);
+  // entry 1000 x (0.001 + 0.001) = 2; day 1 funding +0.1% pays the short 1; day 2 -0.2% costs 2; exit 2000 x (0.001 + 0.002) = 6.
+  assert.ok(Math.abs(full.trade - 8) < 1e-9); assert.ok(Math.abs(full.funding - 1) < 1e-9); assert.ok(Math.abs(full.total - 9) < 1e-9);
+  assert.deepEqual(legCost(leg, 0).total, 0);
+  assert.ok(Math.abs(legCost(leg, 0.5).total - 4.5) < 1e-9);
+  const f = forwardCost({fee: 0.00035, book: {entry: Array(STEPS).fill(5), exit: Array(STEPS).fill(5)}, notional: 10_000, dailyRate: -0.001}, 1);
+  assert.ok(Math.abs(f.trade - 10_000 * (0.0007 + 0.001)) < 1e-9); assert.ok(Math.abs(f.funding - 10_000 * 0.001 * TEST) < 1e-9);
+  assert.equal(residual(100, "direct", 1, 0.5), 50);
+  assert.ok(Math.abs(residual(100, "proxy", 0.64, 1) - 60) < 1e-9);
+});
+
+test("funding: seconds or milliseconds, daily sums and gaps filled with the window average", () => {
+  const start = 1_795_219_200_000;
+  const hourly = Array.from({length: 48}, (_, h) => ({timestamp: (start + h * 3_600_000) / 1000, fundingRatePercentage: "0.01"}));
+  const f = dailyFunding(hourly, start, 2);
+  assert.ok(Math.abs(f.perDay[0] - 0.0024) < 1e-12); assert.equal(f.hours, 48); assert.ok(Math.abs(f.annual - 0.0001 * 24 * 365) < 1e-12);
+  const ms = dailyFunding(hourly.map(r => ({...r, timestamp: r.timestamp * 1000})), start, 2);
+  assert.deepEqual(ms.perDay, f.perDay);
+  const gap = dailyFunding(hourly.slice(0, 30), start, 2);
+  assert.equal(gap.hours, 30); assert.ok(Math.abs(gap.perDay[1] - 0.0024) < 1e-12);
+  assert.deepEqual(dailyFunding(null, start, 2).perDay, [0, 0]);
+});
+
+test("missing data: gaps, short history, stale and thin prices block assessment", () => {
+  const end = 100 * DAY, pts = Array.from({length: 80}, (_, i) => [end - i * DAY, 1 + i / 100]);
+  assert.equal(daily(pts, end, 78).length, 79);
+  assert.equal(daily(pts.filter((_, i) => i !== 5), end, 78).length, 5, "a gap ends the consecutive run");
+  assert.equal(daily([[end + 5, 1]], end, 10).length, 0, "an intraday point is not a daily close");
+  const vols = Array(75).fill(1e6);
+  assert.equal(quality(asset.slice(-75), vols, NaN).length, 0);
+  assert.equal(quality(asset.slice(-40), vols, NaN)[0].level, "block");
+  assert.equal(quality(Array(75).fill(1), vols, NaN)[0].level, "block");
+  assert.ok(quality(asset.slice(-75), Array(75).fill(1000), NaN).some(f => f.level === "block" && /volume/.test(f.text)));
+  assert.ok(quality(asset.slice(-75), vols, 1000).some(f => f.level === "warn" && /reserve/.test(f.text)));
+});
+
+// A holding shaped like the server report.
+function holding({r2 = 0.8, beta = 1.2, walkVR = 0.6, fillable = true, rate = 0, kind = "proxy", unverified = false} = {}) {
+  const book = {entry: Array(STEPS).fill(fillable ? 10 : null), exit: Array(STEPS).fill(fillable ? 10 : null)};
+  const leg = {instrument: kind === "proxy" ? "SOL" : "JUP", ref: "SOL", beta, r2, unverified, notional: 1000, fee: 0.00035, book, dailyRate: rate};
+  const replayLeg = {...leg, notionals: Array(TEST + 1).fill(1000), path: Array.from({length: TEST + 1}, (_, i) => -i * 10), funding: {perDay: Array(TEST).fill(rate)}};
+  return {symbol: "X", kind, usd: 1000, stats: {today: {usd: 1000, sigma: 0.05}, replay: {usd: 1000, sigma: 0.05}},
+    path: {spot: Array.from({length: TEST + 1}, (_, i) => i * 10)},
+    walk: Array.from({length: 6}, (_, w) => ({window: w, vr: walkVR})), [kind === "proxy" ? "proxy" : "direct"]: {today: leg, replay: replayLeg}};
+}
+
+test("decision: weak correlation, thin books, high cost and unverified contracts are not attractive", () => {
+  assert.equal(decide(holding(), 1).choice, "proxy");
+  const weak = decide(holding({r2: 0.2}), 1);
+  assert.equal(weak.choice, "none"); assert.match(weak.text, /weak fit/);
+  assert.match(decide(holding({walkVR: 0.1}), 1).text, /held-out tests removed a median 10%/);
+  assert.match(decide(holding({fillable: false}), 1).text, /book cannot fill/);
+  const costly = decide(holding({kind: "direct", r2: 1, rate: -0.01}), 1);
+  assert.equal(costly.choice, "none"); assert.match(costly.text, /cost .* of the .* risk it removes/);
+  assert.equal(decide(holding({kind: "direct", r2: 1, rate: -0.01}), 1, {...RULES, maxCostShare: 0.9}).choice, "direct");
+  assert.match(decide(holding({kind: "direct", r2: 1, unverified: true}), 1).text, /not verified/);
+  assert.equal(decide(holding(), 0).choice, null);
+});
+
+test("wallet strategies: unfillable and unverified hedges stay unhedged", () => {
+  const h = holding({kind: "direct", r2: 1});
+  const [none, direct] = strategies([h], 1);
+  assert.equal(none.end, 140); assert.equal(direct.hedged, 1000);
+  assert.ok(Math.abs(direct.end - (140 - 140 - legCost(h.direct.replay, 1).total)) < 1e-9);
+  assert.equal(strategies([holding({kind: "direct", r2: 1, fillable: false})], 1)[1].hedged, 0);
+  assert.equal(strategies([holding({kind: "direct", r2: 1, unverified: true})], 1)[1].hedged, 0);
+  const missing = strategies([h, {symbol: "Y", kind: "none", usd: 50}], 1);
+  assert.equal(missing[0].unassessed, 50);
+});
+
+test("offline example snapshot loads without a key and keeps its labels", async () => {
+  const saved = process.env.COINGECKO_API_KEY;
+  delete process.env.COINGECKO_API_KEY;
+  try {
+    const {report} = await import("../data.js");
+    const r = await report(null);
+    assert.equal(r.source, "snapshot");
+    assert.ok(r.holdings.length >= 5 && r.holdings.every(h => h.illustrative));
+    assert.ok(r.test.start - r.fit.end === 0 && r.test.end - r.test.start === TEST * DAY);
+    for (const kind of ["direct", "proxy", "cash", "none"]) assert.ok(r.holdings.some(h => h.kind === kind), kind);
+    assert.ok(r.holdings.some(h => h.path && decide(h, 1).choice === "none"), "at least one hedge is not attractive");
+    await assert.rejects(report("11111111111111111111111111111111"), /CoinGecko key/);
+  } finally { if (saved !== undefined) process.env.COINGECKO_API_KEY = saved; }
 });
