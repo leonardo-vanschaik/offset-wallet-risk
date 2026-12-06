@@ -1,4 +1,4 @@
-import {decide, legCost, medianVR, qualifies, RULES, strategies, TEST} from "/risk.js";
+import {decide, fillableCoverage, heldOut, RULES, strategies, TEST} from "/risk.js";
 const $ = id => document.getElementById(id);
 const money = n => {
   if (!Number.isFinite(n)) return "n/a";
@@ -105,14 +105,14 @@ function row(h) {
 }
 function walkTable(h) {
   const box = node("div", null, "table-wrap");
-  const t = node("table"); t.append(node("caption", "Proxy walk-forward: each window fits 60 days, then tests the next 14 days with CoinGecko prices for both legs."));
-  const head = node("tr"); for (const c of ["Test window", "Proxy", "Beta", "Fit R²", "Variance removed", "Unhedged", "Hedged", ""]) head.append(node("th", c));
+  const t = node("table"); t.append(node("caption", "Proxy walk-forward: each window fits 60 days, then tests the next 14 days with CoinGecko prices for both legs. Squared moves removed is 1 minus the ratio of hedged to unhedged squared daily dollar changes (no mean subtracted, so not a variance ratio)."));
+  const head = node("tr"); for (const c of ["Test window", "Proxy", "Beta", "Fit R²", "Squared moves removed", "Unhedged", "Hedged", ""]) head.append(node("th", c));
   { const th = node("thead"); th.append(head); t.append(th); }
   const body = node("tbody");
   for (const w of h.walk) {
-    const tr = node("tr", null, w.vr < RULES.minWalkVR ? "poor" : "");
-    tr.append(cell(day(w.fitEnd) + " to " + day(w.end)), cell(w.ref), cell(w.beta.toFixed(2)), cell(w.r2.toFixed(2)), cell(pct(w.vr)), cell(signed(w.unhedged)), cell(signed(w.hedged)),
-      cell((w.window === 0 ? "Latest window. " : "") + (w.vr < 0 ? "Proxy added risk" : w.vr < RULES.minWalkVR ? "Proxy did poorly" : "")));
+    const tr = node("tr", null, w.sqRemoved < RULES.minSqRemoved ? "poor" : "");
+    tr.append(cell(day(w.fitEnd) + " to " + day(w.end)), cell(w.ref), cell(w.beta.toFixed(2)), cell(w.r2.toFixed(2)), cell(pct(w.sqRemoved)), cell(signed(w.unhedged)), cell(signed(w.hedged)),
+      cell((w.window === 0 ? "Latest window. " : "") + (w.sqRemoved < 0 ? "Proxy added risk" : w.sqRemoved < RULES.minSqRemoved ? "Proxy did poorly" : "")));
     body.append(tr);
   }
   t.append(body); box.append(t);
@@ -123,20 +123,16 @@ function compare(h, c, rules) {
   const today = decide(h, c, rules, "today");
   const t = node("table"), head = node("tr");
   for (const x of ["", "No hedge", "Direct", "Proxy"]) head.append(node("th", x));
-  t.append(node("caption", "Held-out rows use " + day(report.test.start) + " to " + day(report.test.end) + ". Today rows use the latest 60 days and today's book."));
+  t.append(node("caption", "Held-out rows use " + day(report.test.start) + " to " + day(report.test.end) + ". Today rows use the latest 60 days. " +
+    "Fill and trading cost use today's Phoenix order book in every row, because historical books are not available. A size the book cannot fill shows no result."));
   { const th = node("thead"); th.append(head); t.append(th); }
   const body = node("tbody");
   const legs = {direct: h.direct, proxy: h.proxy};
-  const held = kind => {
-    const leg = legs[kind]?.replay;
-    if (!leg) return null;
-    const lc = legCost(leg, c), path = h.path.spot.map((s, i) => s + c * leg.path[i] - lc.path[i]);
-    const daily = path.slice(1).map((v, i) => v - path[i]);
-    return {end: path.at(-1), swing: Math.sqrt(daily.reduce((a, x) => a + x * x, 0) / daily.length), lc};
-  };
-  const spotDaily = h.path.spot.slice(1).map((v, i) => v - h.path.spot[i]);
-  const none = {end: h.path.spot.at(-1), swing: Math.sqrt(spotDaily.reduce((a, x) => a + x * x, 0) / spotDaily.length)};
-  const H = {direct: held("direct"), proxy: held("proxy")};
+  const none = heldOut(h, "none", c);
+  const H = {direct: heldOut(h, "direct", c), proxy: heldOut(h, "proxy", c)};
+  const NO_FILL = "Not fillable";
+  const held = (k, fn) => H[k].fillable ? fn(H[k]) : NO_FILL;
+  const now = (k, fn) => !today.options[k] ? "n/a" : today.options[k].cost.fillable ? fn(today.options[k]) : NO_FILL;
   const na = kind => kind === "direct" ? (h.kind === "proxy" ? "No verified market" : "n/a") : "n/a";
   const line = (label, fnNone, fn) => {
     const tr = node("tr"); tr.append(node("th", label));
@@ -148,13 +144,17 @@ function compare(h, c, rules) {
     const l = legs[k].today; const extra = k === "proxy" ? " (beta " + l.beta.toFixed(2) + ", R² " + l.r2.toFixed(2) + ")" : l.unverified ? " (ratio unverified)" : "";
     return "Short " + qty(l.qty * c) + " " + l.instrument + extra;
   });
-  line("Held-out 14-day change", signed(none.end), k => signed(H[k].end));
-  line("Held-out typical daily swing", money(none.swing), k => money(H[k].swing));
-  line("Held-out trading cost", money(0), k => H[k].lc.fillable ? money(H[k].lc.trade) : "Book too thin");
-  line("Held-out funding (Phoenix actual)", money(0), k => paid(H[k].lc.funding));
+  line("Largest size today's book fills", "n/a", k => {
+    const most = fillableCoverage(legs[k].today, 1);
+    return most > 0 ? pct(most) + " coverage" : "None";
+  });
+  line("Held-out 14-day change", signed(none.end), k => held(k, r => signed(r.end)));
+  line("Held-out typical daily swing", money(none.swing), k => held(k, r => money(r.swing)));
+  line("Held-out trading cost", money(0), k => held(k, r => money(r.trade)));
+  line("Held-out funding (Phoenix actual)", money(0), k => held(k, r => paid(r.funding)));
   line("Funding rate now, per year", "n/a", k => legs[k].today.annual == null ? "Unavailable" : (legs[k].today.annual * 100).toFixed(1) + "% " + (legs[k].today.annual >= 0 ? "paid to shorts" : "paid by shorts"));
-  line("One-sigma 14-day risk left today", money(today.options.direct?.risk ?? today.options.proxy?.risk ?? h.stats.today.usd * h.stats.today.sigma * Math.sqrt(TEST)), k => today.options[k] ? money(today.options[k].left) : "n/a");
-  line("Expected 14-day cost today", money(0), k => today.options[k] ? (today.options[k].cost.fillable ? money(today.options[k].cost.total) : "Book too thin") : "n/a");
+  line("One-sigma 14-day risk left today", money(today.options.direct?.risk ?? today.options.proxy?.risk ?? h.stats.today.usd * h.stats.today.sigma * Math.sqrt(TEST)), k => now(k, o => money(o.left)));
+  line("Expected 14-day cost today", money(0), k => now(k, o => money(o.cost.total)));
   line("Data for hedge leg", "CoinGecko", k => legs[k].replay.source);
   t.append(body);
   const wrap = node("div", null, "table-wrap"); wrap.append(t);
@@ -191,7 +191,9 @@ function render() {
     body.append(tr);
   }
   $("eventText").textContent = (ev ? "Largest SOL move in the test window: " + day(ev.from) + " to " + day(ev.to) + " UTC closes, " + (ev.change * 100).toFixed(1) + "% (CoinGecko daily prices). " : "") +
-    "Left unhedged counts priced holdings with no hedge in that strategy plus holdings that cannot be assessed. Typical daily swing is the root mean square of daily dollar changes.";
+    "Left unhedged is the holding value not covered by a placed hedge: the uncovered share of each hedged holding (100% minus coverage), holdings with no hedge or a hedge the book cannot fill, and holdings that cannot be assessed. " +
+    "A proxy hedge covers its beta-matched value but removes only part of the risk. Typical daily swing is the root mean square of daily dollar changes. " +
+    "Fill and trading cost use today's Phoenix order book, not the book on those dates, because historical books are not available.";
   last = [plans, ev];
   draw(plans, ev);
 }

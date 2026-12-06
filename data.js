@@ -118,6 +118,8 @@ const recentRate = (rates, from, days) => { const f = dailyFunding(rates, from, 
 async function hedgeInputs(sym, end, qtyReplay, qtyToday) {
   const [b, rates, c] = await Promise.all([book(sym).catch(() => null), funding(sym, end).catch(() => null), candles(sym, end).catch(() => null)]);
   const start = end - TEST * DAY;
+  // Limitation: the held-out replay uses today's book too (replayBook), because Phoenix offers no
+  // historical order books. Fill and cost in past windows are therefore estimates from today's depth.
   return {
     replayBook: b ? bookSteps(b, qtyReplay) : null, todayBook: b ? bookSteps(b, qtyToday) : null,
     funding: rates ? dailyFunding(rates, start, TEST) : null,

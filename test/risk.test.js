@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {bookSteps, classify, DAY, daily, dailyFunding, decide, FIT, fit, forwardCost, impact, legCost, multiplier, quality,
-  replay, residual, roundLots, RULES, SOL_MINT, split, STEPS, strategies, TEST, walkForward} from "../risk.js";
+import {bookSteps, classify, DAY, daily, dailyFunding, decide, fillableCoverage, FIT, fit, forwardCost, heldOut, impact, legCost, multiplier, quality,
+  replay, residual, roundLots, RULES, SOL_MINT, split, STEPS, strategies, TEST, THRESHOLDS, walkForward} from "../risk.js";
 
 const JUP_MINT = "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN";
 const market = (symbol, coin, extra = {}) => ({symbol, marketStatus: "active", baseLotsDecimals: 2, takerFee: 0.00035,
@@ -77,7 +77,7 @@ test("fit and evaluation windows are distinct and held-out prices never change t
   const a = walkForward(asset, {SOL: ref}, 100), b = walkForward(shocked, {SOL: ref}, 100);
   assert.equal(a.length, 6); assert.equal(a[0].beta, b[0].beta, "latest window fit ignores its own test days");
   assert.deepEqual(a.slice(1), b.slice(1), "earlier windows end before the shock");
-  assert.ok(a[0].vr > 0.8 && b[0].vr < 0, "the shocked window shows the proxy doing poorly");
+  assert.ok(a[0].sqRemoved > 0.8 && b[0].sqRemoved < 0, "the shocked window shows the proxy doing poorly");
   assert.throws(() => split(asset.slice(0, FIT + TEST)), /Not enough history/);
 });
 
@@ -132,26 +132,66 @@ test("missing data: gaps, short history, stale and thin prices block assessment"
 });
 
 // A holding shaped like the server report.
-function holding({r2 = 0.8, beta = 1.2, walkVR = 0.6, fillable = true, rate = 0, kind = "proxy", unverified = false} = {}) {
-  const book = {entry: Array(STEPS).fill(fillable ? 10 : null), exit: Array(STEPS).fill(fillable ? 10 : null)};
-  const leg = {instrument: kind === "proxy" ? "SOL" : "JUP", ref: "SOL", beta, r2, unverified, notional: 1000, fee: 0.00035, book, dailyRate: rate};
-  const replayLeg = {...leg, notionals: Array(TEST + 1).fill(1000), path: Array.from({length: TEST + 1}, (_, i) => -i * 10), funding: {perDay: Array(TEST).fill(rate)}};
+// fillSteps: how many 5% coverage steps the book can fill (STEPS means the full size).
+function holding({r2 = 0.8, beta = 1.2, walkSq = 0.6, windows = 6, fillable = true, fillSteps = fillable ? STEPS : 0, rate = 0, kind = "proxy",
+  unverified = false, notional = 1000} = {}) {
+  const side = Array.from({length: STEPS}, (_, i) => i < fillSteps ? 10 : null);
+  const book = {entry: side, exit: [...side]};
+  const leg = {instrument: kind === "proxy" ? "SOL" : "JUP", ref: "SOL", beta, r2, unverified, notional, fee: 0.00035, book, dailyRate: rate};
+  const replayLeg = {...leg, notionals: Array(TEST + 1).fill(notional), path: Array.from({length: TEST + 1}, (_, i) => -i * 10 * notional / 1000), funding: {perDay: Array(TEST).fill(rate)}};
   return {symbol: "X", kind, usd: 1000, stats: {today: {usd: 1000, sigma: 0.05}, replay: {usd: 1000, sigma: 0.05}},
     path: {spot: Array.from({length: TEST + 1}, (_, i) => i * 10)},
-    walk: Array.from({length: 6}, (_, w) => ({window: w, vr: walkVR})), [kind === "proxy" ? "proxy" : "direct"]: {today: leg, replay: replayLeg}};
+    walk: Array.from({length: windows}, (_, w) => ({window: w, sqRemoved: walkSq})), [kind === "proxy" ? "proxy" : "direct"]: {today: leg, replay: replayLeg}};
 }
 
 test("decision: weak correlation, thin books, high cost and unverified contracts are not attractive", () => {
   assert.equal(decide(holding(), 1).choice, "proxy");
   const weak = decide(holding({r2: 0.2}), 1);
   assert.equal(weak.choice, "none"); assert.match(weak.text, /weak fit/);
-  assert.match(decide(holding({walkVR: 0.1}), 1).text, /held-out tests removed a median 10%/);
+  assert.match(decide(holding({walkSq: 0.1}), 1).text, /held-out tests removed a median 10% of squared daily moves/);
   assert.match(decide(holding({fillable: false}), 1).text, /book cannot fill/);
   const costly = decide(holding({kind: "direct", r2: 1, rate: -0.01}), 1);
   assert.equal(costly.choice, "none"); assert.match(costly.text, /cost .* of the .* risk it removes/);
   assert.equal(decide(holding({kind: "direct", r2: 1, rate: -0.01}), 1, {...RULES, maxCostShare: 0.9}).choice, "direct");
   assert.match(decide(holding({kind: "direct", r2: 1, unverified: true}), 1).text, /not verified/);
   assert.equal(decide(holding(), 0).choice, null);
+});
+
+test("decision: fewer than two walk-forward windows is insufficient held-out evidence, not a pass", () => {
+  const one = decide(holding({windows: 1}), 1);
+  assert.equal(one.choice, "none"); assert.match(one.text, /insufficient held-out evidence: 1 walk-forward window, need 2/);
+  assert.equal(decide(holding({windows: 0}), 1).choice, "none");
+  // The replay decision may use only windows that ended before the fit end (window 1 and later).
+  const replayOnly = decide(holding({windows: 2}), 1, RULES, "replay");
+  assert.equal(replayOnly.choice, "none"); assert.match(replayOnly.text, /insufficient held-out evidence: 1 walk-forward window/);
+  assert.equal(decide(holding({windows: 3}), 1, RULES, "replay").choice, "proxy");
+  // A direct hedge does not rely on a fitted proxy, so walk-forward evidence does not apply to it.
+  assert.equal(decide(holding({kind: "direct", r2: 1, windows: 0}), 1).choice, "direct");
+});
+
+test("thresholds are frozen in one exported constant that the rules use", () => {
+  assert.ok(Object.isFrozen(THRESHOLDS));
+  assert.deepEqual({minR2: THRESHOLDS.minR2, minSqRemoved: THRESHOLDS.minSqRemoved, maxCostShare: THRESHOLDS.maxCostShare, priceTolerance: THRESHOLDS.priceTolerance},
+    {minR2: 0.35, minSqRemoved: 0.3, maxCostShare: 0.25, priceTolerance: 0.05});
+  for (const k of Object.keys(THRESHOLDS)) if (k !== "frozenOn") assert.equal(RULES[k], THRESHOLDS[k], k);
+});
+
+test("held-out route results: a trade the book cannot fill shows no result numbers, only the largest fillable size", () => {
+  const h = holding({kind: "direct", r2: 1, fillSteps: 15});
+  assert.equal(fillableCoverage(h.direct.replay, 1), 0.75);
+  assert.equal(fillableCoverage(h.direct.replay, 0.5), 0.5);
+  assert.equal(fillableCoverage(holding({kind: "direct", fillSteps: 0}).direct.replay, 1), 0);
+  const full = heldOut(h, "direct", 1);
+  assert.equal(full.fillable, false); assert.equal(full.maxCoverage, 0.75);
+  for (const k of ["end", "swing", "trade", "funding"]) assert.equal(full[k], undefined, k);
+  const part = heldOut(h, "direct", 0.75);
+  assert.equal(part.fillable, true);
+  assert.ok(Number.isFinite(part.end) && Number.isFinite(part.swing) && part.trade > 0);
+  assert.ok(Math.abs(part.end - (140 - 0.75 * 140 - legCost(h.direct.replay, 0.75).total)) < 1e-9);
+  const none = heldOut(h, "none", 1);
+  assert.equal(none.end, 140); assert.equal(none.swing, 10);
+  assert.equal(heldOut(h, "proxy", 1), null);
+  assert.match(decide(holding({kind: "direct", r2: 1, fillSteps: 15}), 1).text, /book cannot fill \$1,000; it fills up to 75%/);
 });
 
 test("wallet strategies: unfillable and unverified hedges stay unhedged", () => {
@@ -165,6 +205,20 @@ test("wallet strategies: unfillable and unverified hedges stay unhedged", () => 
   assert.equal(missing[0].unassessed, 50);
 });
 
+test("wallet strategies: a partial hedge counts only the covered share as hedged", () => {
+  // 5% coverage of a $1,000 direct holding hedges $50 and leaves $950 exposed.
+  const [none, direct] = strategies([holding({kind: "direct", r2: 1})], 0.05);
+  assert.ok(Math.abs(direct.hedged - 50) < 1e-9); assert.ok(Math.abs(direct.open - 950) < 1e-9);
+  assert.equal(none.hedged, 0); assert.equal(none.open, 1000);
+  // A beta-sized proxy at 5% hedges the same $50 of holding value.
+  const proxy = strategies([holding({beta: 1.2, notional: 1200})], 0.05)[2];
+  assert.ok(Math.abs(proxy.hedged - 50) < 1e-9); assert.ok(Math.abs(proxy.open - 950) < 1e-9);
+  // A hedge rounded down to half the beta-matched size covers half the holding, even at full coverage.
+  const small = strategies([holding({beta: 1.2, notional: 600})], 1)[2];
+  assert.ok(Math.abs(small.hedged - 500) < 1e-9); assert.ok(Math.abs(small.open - 500) < 1e-9);
+  for (const p of strategies([holding({kind: "direct", r2: 1})], 0.4)) assert.ok(Math.abs(p.hedged + p.open - 1000) < 1e-9, p.id);
+});
+
 test("offline example snapshot loads without a key and keeps its labels", async () => {
   const saved = process.env.COINGECKO_API_KEY;
   delete process.env.COINGECKO_API_KEY;
@@ -175,6 +229,7 @@ test("offline example snapshot loads without a key and keeps its labels", async 
     assert.ok(r.holdings.length >= 5 && r.holdings.every(h => h.illustrative));
     assert.ok(r.test.start - r.fit.end === 0 && r.test.end - r.test.start === TEST * DAY);
     for (const kind of ["direct", "proxy", "cash", "none"]) assert.ok(r.holdings.some(h => h.kind === kind), kind);
+    assert.ok(r.holdings.filter(h => h.walk).every(h => h.walk.every(w => Number.isFinite(w.sqRemoved))), "walk-forward windows carry sqRemoved");
     assert.ok(r.holdings.some(h => h.path && decide(h, 1).choice === "none"), "at least one hedge is not attractive");
     await assert.rejects(report("11111111111111111111111111111111"), /CoinGecko key/);
   } finally { if (saved !== undefined) process.env.COINGECKO_API_KEY = saved; }

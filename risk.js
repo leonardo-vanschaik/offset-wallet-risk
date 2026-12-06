@@ -10,12 +10,32 @@ export const WSOL_MINT = "So11111111111111111111111111111111111111112";
 export const REFS = ["SOL", "BTC"];
 export const REF_COINS = {SOL: "solana", BTC: "bitcoin"};
 
+// Decision thresholds, frozen on 6 December 2026. Do not tune them on evaluation output
+// (`npm run evaluate`). They are policy choices, not fitted values, and some were set after seeing
+// the example, so they are provisional until an out-of-sample check supports them.
+export const THRESHOLDS = Object.freeze({
+  frozenOn: "2026-12-06",
+  // Set 5 Dec 2026 in the first release (f50a1f4), before any walk-forward test existed:
+  // a proxy must explain at least 35% of fit-window return variance, with 0 < beta <= 3.
+  minR2: 0.35,
+  maxBeta: 3,
+  // Set 6 Dec 2026 (e6ae5e2). First 20%, raised to 30% after seeing the PYTH proxy pass at 27%.
+  // This one was chosen with the example in view. Median of the share of squared daily dollar
+  // moves removed across walk-forward windows (see walkForward; not a variance ratio).
+  minSqRemoved: 0.3,
+  // Set 6 Dec 2026 together with the walk-forward rule: a proxy is judged only with at least two
+  // walk-forward windows. Fewer windows is "insufficient held-out evidence" and the proxy is rejected.
+  minWalkWindows: 2,
+  // Set 6 Dec 2026 (e6ae5e2) as a round default while the example was visible: expected cost over
+  // TEST days at most 25% of the one-sigma risk removed. The page lets the user change it.
+  maxCostShare: 0.25,
+  // Set 6 Dec 2026 (e6ae5e2) as a round default: Phoenix mark within 5% of the CoinGecko price
+  // times the contract multiplier. Catches a wrong multiplier (1000x) or a different asset.
+  priceTolerance: 0.05
+});
+
 export const RULES = {
-  minR2: 0.35,          // proxy needs this much fit-window variance explained
-  maxBeta: 3,           // and a positive beta no larger than this
-  minWalkVR: 0.3,       // median held-out variance removed across walk-forward windows
-  maxCostShare: 0.25,   // cost over the horizon at most this share of the risk removed
-  priceTolerance: 0.05, // Phoenix mark vs CoinGecko price times multiplier
+  ...THRESHOLDS,
   minVolume: 25_000,    // median daily USD volume below this: cannot assess
   warnVolume: 500_000,
   maxStale: 0.25,       // share of unchanged daily prices: cannot assess above this
@@ -23,6 +43,7 @@ export const RULES = {
   jump: 0.5,            // single daily move flagged as noisy
   warnReserve: 50_000   // onchain pool reserve in USD
 };
+delete RULES.frozenOn;
 
 export const STABLE = new Set(["usd-coin", "tether", "usds", "paypal-usd", "ethena-usde", "first-digital-usd", "usd1-wlfi", "dai", "global-dollar", "usdtb"]);
 const WELL_KNOWN = new Set(["SOL", "WSOL", "USDC", "USDT", "JUP", "BONK", "WIF", "JTO", "PYTH", "RAY", "ORCA", "BTC", "ETH", "JITOSOL", "MSOL"]);
@@ -249,6 +270,37 @@ export function legCost(leg, c) {
   return {trade: entry + exit, funding, total: path.at(-1), fillable: inBps != null && outBps != null, path};
 }
 
+// Largest 5% coverage step at or below c that the book fills on both entry and exit. 0 if none.
+export function fillableCoverage(leg, c) {
+  for (let k = Math.min(STEPS, Math.round(c * STEPS)); k >= 1; k--)
+    if (leg.book?.entry?.[k - 1] != null && leg.book?.exit?.[k - 1] != null) return k / STEPS;
+  return 0;
+}
+
+// Held-out result of one route ("none", "direct" or "proxy") at coverage c, as the page shows it.
+// A trade the book cannot fill at c gets no result numbers, only the largest coverage it can fill.
+// Fill and cost use today's Phoenix book: historical books are not available.
+export function heldOut(h, kind, c) {
+  const swing = p => rms(p.slice(1).map((v, i) => v - p[i]));
+  const spot = h.path.spot;
+  if (kind === "none") return {fillable: true, c: 0, end: spot.at(-1), swing: swing(spot)};
+  const leg = h[kind]?.replay;
+  if (!leg) return null;
+  const lc = legCost(leg, c);
+  if (!lc.fillable) return {fillable: false, c, notional: leg.notional * c, maxCoverage: fillableCoverage(leg, c)};
+  const path = spot.map((s, i) => s + c * leg.path[i] - lc.path[i]);
+  return {fillable: true, c, end: path.at(-1), swing: swing(path), trade: lc.trade, funding: lc.funding, path};
+}
+
+// Share of the holding's value that a placed hedge covers at full coverage: hedge notional over the
+// beta-matched value (beta 1 for a direct contract), at most 1. Lot rounding can make it smaller.
+export function effectiveCoverage(h, kind) {
+  const leg = h[kind]?.replay, value = h.stats?.replay?.usd;
+  const beta = kind === "direct" ? 1 : leg?.beta;
+  if (!leg || !(value > 0) || !(beta > 0) || !(leg.notional > 0)) return 0;
+  return Math.min(1, leg.notional / (beta * value));
+}
+
 // Expected cost over the next TEST days from today's book and a daily funding rate.
 export function forwardCost(leg, c) {
   if (c <= 0) return {trade: 0, funding: 0, total: 0, fillable: true};
@@ -269,6 +321,10 @@ export function residual(risk, kind, r2, c) {
 
 // Walk-forward evaluation: fit on FIT returns, test the fixed hedge on the next TEST returns.
 // asset and refs are oldest-first daily prices ending on the same date. Window 0 is the latest.
+// sqRemoved is the share of squared daily dollar moves the hedge removed:
+// 1 - sum(hedged daily change^2) / sum(unhedged daily change^2). No mean is subtracted, so it is
+// not a variance ratio: drift counts as risk, which matches the page's typical daily swing (root mean
+// square of daily dollar changes). sqRemoved = 1 - (hedged swing / unhedged swing)^2.
 export function walkForward(asset, refs, units, windows = WINDOWS) {
   const out = [];
   for (let w = 0; w < windows; w++) {
@@ -284,13 +340,13 @@ export function walkForward(asset, refs, units, windows = WINDOWS) {
     const r = replay(spot, ref, units, qty);
     const dSpot = r.spot.slice(1).map((v, i) => v - r.spot[i]);
     const dHedged = r.spot.slice(1).map((v, i) => v + r.hedge[i + 1] - r.spot[i] - r.hedge[i]);
-    const vr = 1 - dHedged.reduce((a, x) => a + x * x, 0) / (dSpot.reduce((a, x) => a + x * x, 0) || 1);
-    out.push({window: w, fitEndIx: fitEnd, endIx, ref: f.ref, beta: f.beta, r2: f.r2, qualifies: qualifies(f), vr,
+    const sqRemoved = 1 - dHedged.reduce((a, x) => a + x * x, 0) / (dSpot.reduce((a, x) => a + x * x, 0) || 1);
+    out.push({window: w, fitEndIx: fitEnd, endIx, ref: f.ref, beta: f.beta, r2: f.r2, qualifies: qualifies(f), sqRemoved,
       unhedged: r.spot.at(-1), hedged: r.spot.at(-1) + r.hedge.at(-1)});
   }
   return out;
 }
-export const medianVR = walk => median(walk.map(w => w.vr));
+export const medianSqRemoved = walk => median(walk.map(w => w.sqRemoved));
 
 // Decide whether a hedge is worth it. `at` is "today" or "replay" (data known at the fit end only).
 export function decide(h, c, rules = RULES, at = "today") {
@@ -306,11 +362,19 @@ export function decide(h, c, rules = RULES, at = "today") {
     if (leg.unverified) why.push("the token to share ratio is not verified");
     if (kind === "proxy") {
       if (!qualifies(leg, rules)) why.push(`weak fit with ${leg.ref} (beta ${leg.beta.toFixed(2)}, R² ${leg.r2.toFixed(2)})`);
-      const vr = medianVR(walk);
-      if (walk.length >= 2 && !(vr >= rules.minWalkVR)) why.push(`held-out tests removed a median ${Math.round(vr * 100)}% of variance`);
+      // Too few walk-forward windows is not evidence that the proxy works.
+      if (walk.length < rules.minWalkWindows)
+        why.push(`insufficient held-out evidence: ${walk.length} walk-forward window${walk.length === 1 ? "" : "s"}, need ${rules.minWalkWindows}`);
+      else {
+        const sq = medianSqRemoved(walk);
+        if (!(sq >= rules.minSqRemoved)) why.push(`held-out tests removed a median ${Math.round(sq * 100)}% of squared daily moves`);
+      }
     }
     const cost = forwardCost(leg, c);
-    if (!cost.fillable) why.push(`the Phoenix ${leg.instrument} book cannot fill ${usd(leg.notional * c)}`);
+    if (!cost.fillable) {
+      const most = fillableCoverage(leg, c);
+      why.push(`the Phoenix ${leg.instrument} book cannot fill ${usd(leg.notional * c)}; ${most > 0 ? `it fills up to ${Math.round(most * 100)}% coverage` : "it cannot fill the smallest 5% step"}`);
+    }
     const left = residual(risk, kind, leg.r2 ?? 1, c), removed = risk - left;
     if (cost.fillable && cost.total > rules.maxCostShare * removed)
       why.push(`expected ${TEST}-day cost ${usd(cost.total)} is ${removed > 0 ? Math.round(cost.total / removed * 100) : "over 100"}% of the ${usd(removed)} risk it removes (limit ${Math.round(rules.maxCostShare * 100)}%)`);
@@ -349,7 +413,9 @@ export function strategies(holdings, c, rules = RULES) {
       const leg = h[kind].replay, lc = legCost(leg, c);
       // A hedge the Phoenix book cannot fill at this size is not counted as placed.
       if (!lc.fillable) { open += h.stats?.replay?.usd || 0; continue; }
-      hedged += h.stats?.replay?.usd || 0;
+      // Only the covered share counts as hedged: coverage c times the hedge's effective coverage.
+      const value = h.stats?.replay?.usd || 0, covered = c * effectiveCoverage(h, kind) * value;
+      hedged += covered; open += value - covered;
       for (let i = 0; i < len; i++) path[i] += c * leg.path[i] - lc.path[i];
       cost += lc.total; trade += lc.trade; funding += lc.funding;
     }
