@@ -305,9 +305,52 @@ test("combined order: when the Phoenix read fails, the page says so and does not
   const p = proposal(pair(), 1, RULES, {SOL: twoBook}, {ok: false, error: "Phoenix data unavailable (HTTP 503)."});
   assert.equal(p.known, false); assert.match(p.error, /HTTP 503/);
   const r = p.rows[0];
-  assert.equal(r.current, null); assert.equal(r.result, null); assert.equal(r.change, -16);
-  assert.match(r.note, /not read/);
+  // Only the gross target is known. The additional trade size is unknown, so no order is priced.
+  assert.equal(r.current, null); assert.equal(r.result, null); assert.equal(r.target, 16);
+  assert.equal(r.change, null); assert.equal(r.order, null);
+  assert.match(r.note, /not read/); assert.match(r.note, /unknown/);
+  assert.equal(r.matched, null); assert.equal(r.riskLeft, null);
+  assert.ok(Math.abs(r.targetMatched - 1600) < 1e-9, "the gross target still shows its matched size");
   assert.equal(proposal(pair(), 1, RULES, {SOL: twoBook}, null).known, false);
+  assert.equal(proposal(pair(), 1, RULES, {SOL: twoBook}, null).rows[0].change, null);
+});
+
+test("combined order: a position on a market with no selected hedge is left alone", () => {
+  // No holdings at all and a 3 SOL long: nothing to hedge, so no trade.
+  const empty = proposal([], 1, RULES, {SOL: twoBook}, {...NO_POSITIONS, positions: {SOL: 3}});
+  assert.equal(empty.rows.length, 1);
+  const r = empty.rows[0];
+  assert.equal(r.symbol, "SOL"); assert.equal(r.legs.length, 0); assert.equal(r.unrelated, true);
+  assert.equal(r.current, 3); assert.equal(r.change, 0); assert.equal(r.result, 3); assert.equal(r.order, null);
+  assert.match(r.note, /not part of this hedge/);
+  assert.equal(r.matched, null); assert.equal(r.riskLeft, null);
+  // A hedge on SOL does not touch an unrelated BTC long.
+  const btc = proposal(pair(), 1, RULES, {SOL: twoBook}, {...NO_POSITIONS, positions: {BTC: 2}}).rows.find(x => x.symbol === "BTC");
+  assert.equal(btc.change, 0); assert.equal(btc.result, 2); assert.equal(btc.order, null); assert.equal(btc.unrelated, true);
+  // Legs below one lot give a target of 0: an existing long is not sold either.
+  const tiny = [holding({notional: 33.3}), {...holding({notional: 33.3}), symbol: "Y"}];
+  const zero = proposal(tiny, 1, RULES, {SOL: rawBook(1e6, [], 1)}, {...NO_POSITIONS, positions: {SOL: 3}}).rows[0];
+  assert.equal(zero.target, 0); assert.equal(zero.change, 0); assert.equal(zero.result, 3); assert.equal(zero.order, null);
+});
+
+test("combined order: exposure matched and risk remaining are separate numbers", () => {
+  const risk1 = 1000 * 0.05 * Math.sqrt(TEST);
+  // Proxy, full coverage: the short matches the beta-matched value, but residual risk stays (R squared 0.8).
+  const r = proposal(pair(), 1, RULES, {SOL: twoBook}, NO_POSITIONS).rows[0];
+  assert.ok(Math.abs(r.matched - 1600) < 1e-9); assert.ok(Math.abs(r.exposure - 2400) < 1e-9);
+  assert.ok(Math.abs(r.riskBefore - 2 * risk1) < 1e-9);
+  assert.ok(r.riskLeft > 0, "a proxy leaves risk: " + r.riskLeft);
+  assert.ok(Math.abs(r.riskLeft - 2 * risk1 * Math.sqrt(1 - 0.8)) < 1e-9);
+  assert.equal(r.basisUnmeasured, false);
+  // Half coverage of the proxy leaves more risk.
+  const half = proposal(pair(), 0.5, RULES, {SOL: twoBook}, NO_POSITIONS).rows[0];
+  assert.ok(Math.abs(half.riskLeft - 2 * risk1 * Math.sqrt(1 - 0.8 * 0.75)) < 1e-9);
+  // Direct, full coverage: no price risk left from the hedge ratio, but basis risk is not measured.
+  const d = proposal([holding({kind: "direct", r2: 1})], 1, RULES, BOOKS, NO_POSITIONS).rows[0];
+  assert.equal(d.symbol, "JUP"); assert.ok(Math.abs(d.riskLeft) < 1e-9); assert.equal(d.basisUnmeasured, true);
+  // An existing short larger than the target over-hedges, and risk remaining rises again.
+  const over = proposal(pair(), 1, RULES, {SOL: twoBook}, {...NO_POSITIONS, positions: {SOL: -32}}).rows[0];
+  assert.ok(Math.abs(over.matched - 3200) < 1e-9); assert.ok(over.riskLeft > r.riskLeft);
 });
 
 test("Phoenix trader state: positions summed over subaccounts in contract units, open orders kept apart", () => {

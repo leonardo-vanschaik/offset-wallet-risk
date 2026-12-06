@@ -451,9 +451,17 @@ const toLots = (x, lot) => Math.sign(x) * roundLots(Math.abs(x), lot);
 
 // Proposed change for today. Each holding's chosen hedge (decide at "today", coverage c) is summed into
 // one short per Phoenix market, rounded down to whole lots. The wallet's existing Phoenix position is
-// subtracted, and the remaining change is priced once against that market's book. An existing short at or
-// above the target gets no order (no buy-back is proposed). If the Phoenix read failed (phoenix.ok is not
-// true), current positions are unknown: the change is the full target and nothing is netted.
+// subtracted, and the remaining change is priced once against that market's book.
+// - An existing short at or above the target gets no order (no buy-back is proposed).
+// - A target of 0 (no leg, or legs below one lot) gets no order: an existing position is never reduced.
+// - A position on a market with no selected hedge is shown as not part of this hedge and left alone.
+// - If the Phoenix read failed (phoenix.ok is not true), current positions are unknown: only the gross
+//   target is shown, the additional trade size is null and no order is priced.
+// Two separate measures per market:
+// - matched: dollar size of the resulting short at the book mid, against the beta-matched value (exposure).
+// - riskLeft: one-sigma TEST-day price risk left, summed per holding (an upper bound, as if the holdings
+//   moved together). A proxy leg keeps residual risk from R squared; a direct leg keeps only the
+//   uncovered share, and its basis risk is not measured (basisUnmeasured).
 export function proposal(holdings, c, rules = RULES, books = {}, phoenix = null) {
   const known = phoenix?.ok === true;
   const groups = new Map();
@@ -464,23 +472,27 @@ export function proposal(holdings, c, rules = RULES, books = {}, phoenix = null)
     const usd = h.stats?.today?.usd || 0;
     if (choice !== "direct" && choice !== "proxy") { uncovered += usd; continue; }
     const leg = h[choice].today, beta = choice === "direct" ? 1 : leg.beta;
+    const risk = usd * (h.stats?.today?.sigma ?? NaN) * Math.sqrt(TEST);
     if (!groups.has(leg.instrument)) groups.set(leg.instrument, {legs: [], rate: leg.dailyRate ?? 0});
-    groups.get(leg.instrument).legs.push({symbol: h.symbol, kind: choice, qty: c * leg.qty, beta, usd, exposure: beta * usd});
+    groups.get(leg.instrument).legs.push({symbol: h.symbol, kind: choice, qty: c * leg.qty, full: leg.qty, beta, r2: choice === "direct" ? 1 : leg.r2, usd, exposure: beta * usd, risk});
   }
   if (known) for (const sym of Object.keys(phoenix.positions || {})) if (!groups.has(sym)) groups.set(sym, {legs: [], rate: 0});
   const rows = [...groups].map(([symbol, g]) => {
     const book = books?.[symbol], lot = book?.lot;
+    const unrelated = g.legs.length === 0;
     const want = g.legs.reduce((a, l) => a + l.qty, 0);
     const target = lot > 0 ? roundLots(want, lot) : 0;
     const current = known ? phoenix.positions?.[symbol] || 0 : null;
     let change, result, note = "";
-    if (!known) { change = -target; result = null; note = "Existing Phoenix position not read. The change assumes none."; }
-    else if (current <= -target) { change = 0; result = current; if (target > 0) note = "Existing short already covers this target. No order proposed."; }
+    if (unrelated) { change = 0; result = current; note = "No holding routes a hedge to this market. This position is not part of this hedge and is left alone."; }
+    else if (!known) { change = null; result = null; note = "Existing Phoenix position not read, so the additional trade size is unknown. Only the gross target is shown. No order is priced."; }
+    else if (target === 0) { change = 0; result = current; }
+    else if (current <= -target) { change = 0; result = current; note = "Existing short already covers this target. No order proposed."; }
     else { change = toLots(-target - current, lot); result = -target; }
-    if (want > 0 && !(lot > 0)) note = `No Phoenix ${symbol} book. No order can be priced.`;
-    else if (want > 0 && target === 0) note = `Combined size is below one Phoenix lot (${lot} ${symbol}).`;
+    if (!unrelated && want > 0 && !(lot > 0)) note = `No Phoenix ${symbol} book. No order can be priced.`;
+    else if (!unrelated && want > 0 && target === 0) note = `Combined size is below one Phoenix lot (${lot} ${symbol}).`;
     let order = null;
-    if (change !== 0) {
+    if (change != null && change !== 0) {
       const o = priceOrder(book, change < 0 ? "sell" : "buy", Math.abs(change));
       // Funding over TEST days on the change: a short earns a positive rate, a long pays it.
       const funding = o.mid ? g.rate * TEST * change * o.mid : null;
@@ -489,11 +501,20 @@ export function proposal(holdings, c, rules = RULES, books = {}, phoenix = null)
     }
     const mid = book?.bids?.length && book?.asks?.length ? (book.bids[0][0] + book.asks[0][0]) / 2 : NaN;
     const exposure = g.legs.reduce((a, l) => a + l.exposure, 0);
-    // Exposure left after: beta-matched holding value less the resulting short at mid. Unknown positions
-    // count as none. A proxy short covers its beta-matched value but removes only part of the risk.
-    const after = result ?? change;
-    const left = exposure + after * mid;
-    return {symbol, legs: g.legs, lot, want, target, current, change, result, order, note, exposure, mid, left,
+    const full = g.legs.reduce((a, l) => a + l.full, 0);
+    // Risk left if the market holds a short of `short` contract units, shared pro rata over the legs.
+    const riskAt = short => {
+      const k = full > 0 ? short / full : 0;
+      return g.legs.reduce((a, l) => a + residual(l.risk, l.kind, l.r2, k), 0);
+    };
+    const short = result == null ? null : Math.max(0, -result);
+    const matched = unrelated || short == null ? null : short * mid;
+    const riskLeft = unrelated || short == null ? null : riskAt(short);
+    return {symbol, legs: g.legs, lot, want, target, current, change, result, order, note, unrelated, exposure, mid,
+      matched, left: matched == null ? null : exposure - matched,
+      riskBefore: unrelated ? null : g.legs.reduce((a, l) => a + l.risk, 0), riskLeft,
+      targetMatched: unrelated ? null : target * mid, targetRiskLeft: unrelated ? null : riskAt(target),
+      basisUnmeasured: g.legs.some(l => l.kind === "direct"),
       open: known ? phoenix.orders?.[symbol] || null : null};
   });
   return {known, status: phoenix?.status ?? null, error: known ? null : phoenix?.error || "Phoenix positions were not read.", rows, uncovered};

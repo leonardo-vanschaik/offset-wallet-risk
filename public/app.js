@@ -137,7 +137,7 @@ function drawProposal(c, rules) {
   const p = proposal(report.holdings, c, rules, report.books || {}, report.phoenix);
   const ph = report.phoenix;
   $("phoenixStatus").textContent = !p.known
-    ? (p.error || "Phoenix positions were not read.") + " The changes below are not netted against any existing position. Check your Phoenix account before you act."
+    ? (p.error || "Phoenix positions were not read.") + " Existing positions are unknown, so the additional trade size is unknown and no order is priced. Only the gross target short per market is shown. Check your Phoenix account before you act."
     : ph.status === "example" ? "Illustrative example: there is no wallet, so no Phoenix account was read. Current positions are zero."
     : ph.status === "uninitialized" ? "This wallet has no Phoenix trader account. Current positions are zero."
     : "Existing Phoenix positions read from the public trader state (trader account 0, cross and isolated subaccounts). Resting orders are listed but not netted.";
@@ -150,17 +150,17 @@ function drawProposal(c, rules) {
     const o = r.order;
     const labels = [...$("orders").tHead.rows[0].cells].slice(1).map(c => c.textContent);
     const cells = [cell(position(r.current, r.symbol)),
-      cell(r.change === 0 ? "No change" : (r.change < 0 ? "Sell " : "Buy ") + qty(Math.abs(r.change)) + " " + r.symbol),
+      cell(r.unrelated ? "None. Not part of this hedge" : r.change == null ? "Unknown. Gross target: short " + qty(r.target) + " " + r.symbol
+        : r.change === 0 ? "No change" : (r.change < 0 ? "Sell " : "Buy ") + qty(Math.abs(r.change)) + " " + r.symbol),
       cell(r.result == null ? "Not read" : position(r.result, r.symbol)),
-      cell(!o ? "None" : o.noBook ? "No book" : !o.fillable ? "Not fillable" : o.total >= 0 ? money(o.total) : money(-o.total) + " earned"),
-      cell(Number.isFinite(r.left) ? (r.left < 0 ? money(-r.left) + " net short" : money(r.left)) : "n/a")];
+      cell(r.change == null ? "Not priced" : !o ? "None" : o.noBook ? "No book" : !o.fillable ? "Not fillable" : o.total >= 0 ? money(o.total) : money(-o.total) + " earned"),
+      cell(matchedText(r)), cell(riskText(r))];
     // Phones show each market as a labeled block (see style.css), so every value stays visible.
     cells.forEach((td, i) => { td.dataset.label = labels[i]; });
     tr.append(...cells);
     const li = node("li"); li.append(node("b", r.symbol + ". "));
     const parts = [];
     if (r.legs.length) parts.push("Sum of " + r.legs.map(l => l.symbol + " (" + (l.kind === "direct" ? "direct" : "proxy, beta " + l.beta.toFixed(2)) + ")").join(", ") + ": " + qty(r.want) + " " + r.symbol + ", rounded down to whole lots of " + r.lot + " gives a target short of " + qty(r.target) + ".");
-    else parts.push("No holding routes a hedge to this market. The existing position is shown so that the exposure is complete.");
     if (r.note) parts.push(r.note);
     if (o && o.fillable) parts.push((o.side === "sell" ? "Sell " : "Buy ") + qty(o.qty) + " at " + o.bps.toFixed(1) + " bps impact plus " + (o.fee * 100).toFixed(3) + "% taker fee: " + money(o.trade) + ". Funding over " + TEST + " days at today's rate: " + paid(o.funding ?? 0) + ".");
     else if (o && !o.noBook) parts.push("Today's book cannot fill " + qty(o.qty) + " " + r.symbol + ". The largest size it fills is " + qty(o.maxQty) + (o.maxTrade != null ? ", for " + money(o.maxTrade) + " in fee and impact." : "."));
@@ -169,12 +169,26 @@ function drawProposal(c, rules) {
     notes.push(li);
     return tr;
   }));
-  if (!p.rows.length) body.append((() => { const tr = node("tr"); const td = cell("No hedge is proposed at this coverage and cost limit."); td.colSpan = 6; tr.append(td); return tr; })());
+  if (!p.rows.length) body.append((() => { const tr = node("tr"); const td = cell("No hedge is proposed at this coverage and cost limit."); td.colSpan = 7; tr.append(td); return tr; })());
   $("orderNotes").replaceChildren(...notes);
   $("proposalText").textContent = "Each order is priced once against today's Phoenix book, so holdings that share a market share its depth. " +
-    "Exposure left after is the beta-matched holding value minus the resulting short at the book mid; a proxy short covers that value but removes only part of the risk. " +
+    "Exposure matched is the dollar size of the resulting short at the book mid, against the beta-matched holding value. Matching that value does not remove all risk. " +
+    "Risk remaining is the one-sigma " + TEST + "-day price risk left after the resulting short, summed per holding (an upper bound). A proxy keeps residual risk from its fit R², so it stays above zero at full coverage. " +
+    "A direct contract keeps only the uncovered share; its basis risk (Phoenix mark versus spot) is not measured. " +
     "Not covered by any order: " + money(p.uncovered) + " (holdings with no attractive hedge, no data, or no route). Cash is excluded. " +
     "The rows per holding below explain each choice. No order is placed.";
+}
+
+function matchedText(r) {
+  if (r.unrelated) return "Not part of this hedge";
+  if (r.matched == null) return "Unknown, position not read. The gross target matches " + money(r.targetMatched) + " of " + money(r.exposure);
+  return money(r.matched) + " of " + money(r.exposure) + " beta-matched";
+}
+function riskText(r) {
+  if (r.unrelated) return "Not part of this hedge";
+  const basis = r.basisUnmeasured ? ". Direct: basis risk not measured" : "";
+  if (r.riskLeft == null) return "Unknown, position not read. At the gross target: " + money(r.targetRiskLeft) + " of " + money(r.riskBefore) + basis;
+  return money(r.riskLeft) + " of " + money(r.riskBefore) + basis;
 }
 
 function compare(h, c, rules) {
