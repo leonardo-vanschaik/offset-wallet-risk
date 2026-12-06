@@ -104,8 +104,11 @@ function row(h) {
   return wrap;
 }
 function walkTable(h) {
-  const box = node("div", null, "table-wrap");
-  const t = node("table"); t.append(node("caption", "Proxy walk-forward: each window fits 60 days, then tests the next 14 days with CoinGecko prices for both legs. Squared moves removed is 1 minus the ratio of hedged to unhedged squared daily dollar changes (no mean subtracted, so not a variance ratio)."));
+  // The note sits outside the scrolling box so it wraps to the screen width on phones.
+  const box = node("div", null, "walk");
+  box.append(node("p", "Proxy walk-forward: each window fits 60 days, then tests the next 14 days with CoinGecko prices for both legs. Squared moves removed is 1 minus the ratio of hedged to unhedged squared daily dollar changes (no mean subtracted, so not a variance ratio).", "sub table-note"));
+  const scroll = node("div", null, "table-wrap");
+  const t = node("table"); t.append(node("caption", "Proxy walk-forward windows", "sr"));
   const head = node("tr"); for (const c of ["Test window", "Proxy", "Beta", "Fit R²", "Squared moves removed", "Unhedged", "Hedged", ""]) head.append(node("th", c));
   { const th = node("thead"); th.append(head); t.append(th); }
   const body = node("tbody");
@@ -115,7 +118,7 @@ function walkTable(h) {
       cell((w.window === 0 ? "Latest window. " : "") + (w.sqRemoved < 0 ? "Proxy added risk" : w.sqRemoved < RULES.minSqRemoved ? "Proxy did poorly" : "")));
     body.append(tr);
   }
-  t.append(body); box.append(t);
+  t.append(body); scroll.append(t); box.append(scroll);
   return box;
 }
 
@@ -123,8 +126,9 @@ function compare(h, c, rules) {
   const today = decide(h, c, rules, "today");
   const t = node("table"), head = node("tr");
   for (const x of ["", "No hedge", "Direct", "Proxy"]) head.append(node("th", x));
-  t.append(node("caption", "Held-out rows use " + day(report.test.start) + " to " + day(report.test.end) + ". Today rows use the latest 60 days. " +
-    "Fill and trading cost use today's Phoenix order book in every row, because historical books are not available. A size the book cannot fill shows no result."));
+  t.append(node("caption", "Routes compared for " + h.symbol, "sr"));
+  const note = node("p", "Held-out rows use " + day(report.test.start) + " to " + day(report.test.end) + ". Today rows use the latest 60 days. " +
+    "Fill and trading cost use today's Phoenix order book in every row, because historical books are not available. A size the book cannot fill shows no result.", "sub table-note");
   { const th = node("thead"); th.append(head); t.append(th); }
   const body = node("tbody");
   const legs = {direct: h.direct, proxy: h.proxy};
@@ -157,7 +161,8 @@ function compare(h, c, rules) {
   line("Expected 14-day cost today", money(0), k => now(k, o => money(o.cost.total)));
   line("Data for hedge leg", "CoinGecko", k => legs[k].replay.source);
   t.append(body);
-  const wrap = node("div", null, "table-wrap"); wrap.append(t);
+  const scroll = node("div", null, "table-wrap"); scroll.append(t);
+  const wrap = node("div"); wrap.append(note, scroll);
   return wrap;
 }
 
