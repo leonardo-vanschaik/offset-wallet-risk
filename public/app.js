@@ -187,11 +187,18 @@ function drawProposal(p, c) {
   if (t.riskLeft != null && t.riskBefore > 0) li("Risk remaining in the hedged holdings: " + money(t.riskLeft) + " of " + money(t.riskBefore) + " (one-sigma, " + TEST + " days).");
   const small = p.rows.filter(r => r.tooSmall);
   if (small.length) li("Too small to trade (under " + money(RULES.minOrderUsd) + "), not proposed: " + small.map(r => { const names = r.legs.map(l => l.symbol).filter(n => n !== r.symbol); return r.symbol + (names.length ? " (" + names.join(", ") + ")" : ""); }).join("; ") + ".");
-  li(p.unhedged.length ? "Left unhedged today: " + money(p.uncovered) + ". " + listNames(p.unhedged) + "." : "Left unhedged today: none outside the orders above.", p.unhedged.length ? "warn" : "");
+  // Same definition as the held-out Left unhedged figure: holding value the resulting shorts do not cover.
+  if (p.uncovered > 0.005) {
+    const parts = [p.shortfall.length && "uncovered share of hedged holdings " + money(p.uncoveredHedged), p.unhedged.length && "holdings with no order " + money(p.uncoveredNoOrder)].filter(Boolean);
+    li("Left unhedged today: " + money(p.uncovered) + (parts.length > 1 ? " = " + parts.join(" + ") : "") + "." +
+      (p.shortfall.length ? " Uncovered share: " + listNames(p.shortfall.map(u => ({...u, why: pct(u.share) + " uncovered"}))) + "." : "") +
+      (p.unhedged.length ? " No order: " + listNames(p.unhedged) + "." : ""), "warn");
+  } else li("Left unhedged today: none. The orders above cover every holding in full.");
   $("bluf").replaceChildren(...bluf);
 
   const table = $("orders"), body = table.tBodies[0], notes = [];
-  const shown = p.rows.filter(r => !r.tooSmall);
+  // A too-small market is listed above instead, unless the wallet already holds a position there.
+  const shown = p.rows.filter(r => !r.tooSmall || r.current);
   body.replaceChildren(...shown.map(r => {
     const tr = node("tr"); tr.append(node("th", r.symbol));
     const o = r.order;
@@ -236,7 +243,8 @@ function drawProposal(p, c) {
     "Cost is the taker fee plus price impact to open the order now and to close it later (both on today's book), plus " + TEST + "-day funding at today's rate. Each holding row below prices its own hedge alone and shows its share of this cost. " +
     "Exposure matched is the dollar size of the resulting short at the book mid, against the beta-matched holding value. Matching that value does not remove all risk. " +
     "Risk remaining is the one-sigma " + TEST + "-day price risk left after the resulting short, summed per holding (an upper bound). A proxy keeps residual risk from its fit R², so it stays above zero at full coverage. " +
-    "Left unhedged today uses today's prices. Cash is excluded. No order is placed.";
+    "Left unhedged today is the holding value at today's prices that the resulting shorts do not cover: the uncovered share of each hedged holding (100% minus coverage, plus any shortfall from lot rounding) and holdings with no order. " +
+    "The held-out table below uses the same definition. Cash is excluded. No order is placed.";
 }
 
 function matchedCell(r) {
@@ -327,6 +335,7 @@ function render() {
         if (r.order?.total != null) text += " In the " + r.symbol + " order under Proposed change" + (others ? ", which " + (others === 1 ? "shares one book with 1 other holding" : "shares one book with " + others + " other holdings") + " and rounds to whole lots, its share is about " : ", rounded to whole lots, the cost is ") + costText(l.cost) + ".";
         else if (r.order) text += " The combined " + r.symbol + " order cannot be filled on today's book.";
         else if (r.change == null) text += " The " + r.symbol + " order size is unknown because the Phoenix position was not read.";
+        else if (r.smallChange) text += " An existing " + r.symbol + " short covers " + pct(Math.min(1, -r.current / r.target)) + " of the target. The remaining change would be worth under " + money(rules.minOrderUsd) + ", so no order is proposed.";
         else if (r.change === 0 && r.target > 0) text += " An existing " + r.symbol + " short already covers it, so no order is proposed.";
         else if (r.target === 0) text += " The combined " + r.symbol + " size is below one Phoenix lot, so no order is proposed.";
       }
@@ -335,12 +344,15 @@ function render() {
     el.className = "verdict " + cls;
     const badge = document.querySelector('[data-route="' + i + '"]');
     if (badge) {
-      badge.textContent = route.route === "none" ? "No hedge" : route.label.replace("Hedged", "Hedge") + (route.partial && !hit?.r.tooSmall ? ", partial" : "");
+      // A too-small order is not proposed, so the badge says no hedge, like the verdict.
+      badge.textContent = route.route === "none" ? "No hedge" : hit?.r.tooSmall ? "No hedge: too small to trade" : route.label.replace("Hedged", "Hedge") + (route.partial ? ", partial" : "");
       badge.className = "badge route r-" + (hit?.r.tooSmall ? "none" : route.route) + (route.differs ? " differs" : "");
     }
-    now.set(i, route.route === "none" ? "no hedge" : route.route === "direct" ? "direct" : "via " + leg.instrument + " proxy");
+    // A too-small order is not placed, so the holding counts as not hedged.
+    const placed = hit?.r.tooSmall ? "none" : route.route;
+    now.set(i, placed === "none" ? (hit?.r.tooSmall ? "no hedge (too small)" : "no hedge") : placed === "direct" ? "direct" : "via " + leg.instrument + " proxy");
     const k = klass(h); counts[k] ??= {direct: 0, proxy: 0, none: 0};
-    counts[k][route.route]++;
+    counts[k][placed]++;
   }
   // Route counts per class card, so a direct market hedged by proxy does not read as hedged directly.
   for (const el of document.querySelectorAll("[data-routes]")) {
@@ -380,8 +392,8 @@ function render() {
     body.append(tr);
   }
   $("eventText").textContent = (ev ? "Largest SOL move in the test window: " + day(ev.from) + " to " + day(ev.to) + " UTC closes, " + (ev.change * 100).toFixed(1) + "% (CoinGecko daily prices). " : "") +
-    "Left unhedged here is the holding value at " + fitEnd + " prices not covered by a placed hedge: the uncovered share of each hedged holding (100% minus coverage), holdings with no hedge or a hedge the book cannot fill, and holdings that cannot be assessed. " +
-    "It is a test of the rule on past days. For what to trade now, use Left unhedged today under Proposed change, which uses today's prices and today's choices. " +
+    "Left unhedged here is the holding value at " + fitEnd + " prices not covered by a placed hedge: the uncovered share of each hedged holding (100% minus coverage, plus any shortfall from lot rounding), holdings with no hedge or a hedge the book cannot fill, and holdings that cannot be assessed. " +
+    "It is a test of the rule on past days. Left unhedged today under Proposed change uses the same definition with today's prices, hedge sizes and choices, so the two differ only where those differ, for example a holding the rule hedges today but not with fit-window data. For what to trade now, use Left unhedged today. " +
     "A proxy hedge covers its beta-matched value but removes only part of the risk. Typical daily swing is the root mean square of daily dollar changes. " +
     "Legs on the same Phoenix market are summed into one order, rounded down to whole lots and priced once. " +
     "Fill and trading cost use today's Phoenix order book, not the book on those dates, because historical books are not available.";

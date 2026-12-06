@@ -137,12 +137,12 @@ const usd = n => (n < 0 ? "-$" : "$") + Math.abs(n).toLocaleString("en-US", Math
 // Why a proxy route cannot be sized. leg: {ref, beta, full (unrounded size in ref units), qty (lot-rounded),
 // lot, price (ref price)}. when: "today" or "fit-window". Returns a sentence, or null if the size is usable.
 export function proxyProblem(leg, when) {
-  const at = when === "today" ? "today's" : when;
+  const today = when === "today";
   if (!(leg.beta > 0))
-    return `No proxy hedge: ${at} fit with ${leg.ref} has beta ${Number(leg.beta).toFixed(2)}, so a ${leg.ref} short would not offset this holding.`;
+    return `No proxy hedge: ${today ? `today's fit with ${leg.ref}` : `the fit with ${leg.ref} over the fit window`} has beta ${Number(leg.beta).toFixed(2)}, so a ${leg.ref} short would not offset this holding.`;
   if (!(leg.qty > 0)) {
     const size = Number(Number(leg.full).toPrecision(2));
-    return `No proxy hedge: with beta ${leg.beta.toFixed(2)} to ${leg.ref}, ${at} proxy size is ${size} ${leg.ref} (about ${usd(leg.full * leg.price)}), below one Phoenix ${leg.ref} lot (${leg.lot} ${leg.ref}).`;
+    return `No proxy hedge: with beta ${leg.beta.toFixed(2)} to ${leg.ref}, ${today ? "today's proxy size" : "the proxy size at the end of the fit window"} is ${size} ${leg.ref} (about ${usd(leg.full * leg.price)}), below one Phoenix ${leg.ref} lot (${leg.lot} ${leg.ref}).`;
   }
   return null;
 }
@@ -483,6 +483,14 @@ const toLots = (x, lot) => Math.sign(x) * roundLots(Math.abs(x), lot);
 // - A position on a market with no selected hedge is shown as not part of this hedge and left alone.
 // - If the Phoenix read failed (phoenix.ok is not true), current positions are unknown: only the gross
 //   target is shown, the additional trade size is null and no order is priced.
+// - A whole target worth less than rules.minOrderUsd is too small to trade (tooSmall): no order, and its
+//   holdings have no order. If only the change is that small (an existing short is near the target), the
+//   row stays hedged by the existing short (smallChange) and no order is proposed.
+// Left unhedged today (uncovered) has the same definition as the held-out "Left unhedged" figure in
+// strategies: the holding value not covered by the resulting short. A hedged holding leaves the share its
+// market's short does not cover ((1 - c) plus any lot-rounding shortfall, in shortfall); holdings with no
+// order (no route, no attractive hedge, below one lot, too small, an order the book cannot fill, or not
+// assessed) count in full (in unhedged). Cash is excluded.
 // Two separate measures per market:
 // - matched: dollar size of the resulting short at the book mid, against the beta-matched value (exposure).
 // - riskLeft: one-sigma TEST-day price risk left, summed per holding (an upper bound, as if the holdings
@@ -491,8 +499,8 @@ const toLots = (x, lot) => Math.sign(x) * roundLots(Math.abs(x), lot);
 export function proposal(holdings, c, rules = RULES, books = {}, phoenix = null) {
   const known = phoenix?.ok === true;
   const groups = new Map();
-  // Holdings no order covers today, each with a short reason.
-  const unhedged = [];
+  // Holdings no order covers today, each with a short reason, and the uncovered share of hedged holdings.
+  const unhedged = [], shortfall = [];
   const skip = (h, usd, why) => { if (Number.isFinite(usd) && usd > 0) unhedged.push({symbol: holdingName(h), index: holdings.indexOf(h), usd, why}); };
   for (const h of holdings) {
     if (!h.path) { if (h.kind !== "cash") skip(h, h.usd, h.reason?.startsWith("Not analyzed") ? "not analyzed" : "cannot be assessed"); continue; }
@@ -525,12 +533,18 @@ export function proposal(holdings, c, rules = RULES, books = {}, phoenix = null)
     if (!unrelated && want > 0 && !(lot > 0)) note = `No Phoenix ${symbol} book. No order can be priced.`;
     else if (!unrelated && want > 0 && target === 0) note = `Combined size is below one Phoenix lot (${lot} ${symbol}).`;
     const mid = book?.bids?.length && book?.asks?.length ? (book.bids[0][0] + book.asks[0][0]) / 2 : NaN;
-    // An order worth less than rules.minOrderUsd is not proposed. With an unread position the gross target is tested.
-    const size = change != null ? Math.abs(change) : target;
-    const tooSmall = !unrelated && size > 0 && Number.isFinite(mid) && size * mid < rules.minOrderUsd;
+    const under = q => q > 0 && Number.isFinite(mid) && q * mid < rules.minOrderUsd;
+    // A whole target worth less than rules.minOrderUsd is not proposed, and its holdings have no order.
+    const tooSmall = !unrelated && under(target);
+    // Only the change is that small: an existing short already covers nearly all of the target and stays.
+    const smallChange = !unrelated && !tooSmall && known && change != null && under(Math.abs(change));
     if (tooSmall) {
-      note = `Too small to trade: ${size} ${symbol} is about ${usd(size * mid)}, below the ${usd(rules.minOrderUsd)} minimum order value used here. No order proposed.`;
+      note = `Too small to trade: ${target} ${symbol} is about ${usd(target * mid)}, below the ${usd(rules.minOrderUsd)} minimum order value used here. No order proposed.`;
       if (known) { change = 0; result = current; }
+    } else if (smallChange) {
+      const size = Math.abs(change);
+      note = `Remaining change too small to trade: ${size} ${symbol} is about ${usd(size * mid)}, below the ${usd(rules.minOrderUsd)} minimum order value used here. The existing short covers the rest and stays. No order proposed.`;
+      change = 0; result = current;
     }
     let order = null;
     if (change != null && change !== 0) {
@@ -545,9 +559,20 @@ export function proposal(holdings, c, rules = RULES, books = {}, phoenix = null)
     }
     // Each holding's share of this market's order, pro rata to its unrounded size.
     for (const l of g.legs) { l.share = want > 0 ? l.qty / want : 0; l.cost = order?.total != null ? l.share * order.total : null; }
-    if (tooSmall) for (const l of g.legs) unhedged.push({symbol: l.symbol, index: l.index, usd: l.usd, why: "order too small to trade"});
     const exposure = g.legs.reduce((a, l) => a + l.exposure, 0);
     const full = g.legs.reduce((a, l) => a + l.full, 0);
+    // Short that covers these holdings today: the resulting position after an order that fills, the existing
+    // short when no order is placed or the book cannot fill it, or the gross target when the position is unknown.
+    const held = known ? Math.max(0, -(current || 0)) : 0;
+    const covering = unrelated ? 0 : tooSmall || (order && !order.fillable) ? held : result == null ? target : Math.max(0, -result);
+    const covered = full > 0 ? Math.min(1, covering / full) : 0;
+    const why = tooSmall ? "order too small to trade" : !(lot > 0) ? "no Phoenix book" : target === 0 ? "below one Phoenix lot" : order && !order.fillable ? "book cannot fill the order" : "";
+    for (const l of g.legs) {
+      const left = l.usd * (1 - covered);
+      if (!(left > 0.005)) continue;
+      if (covered > 0) shortfall.push({symbol: l.symbol, index: l.index, usd: left, share: 1 - covered});
+      else unhedged.push({symbol: l.symbol, index: l.index, usd: left, why: why || "not covered"});
+    }
     // Risk left if the market holds a short of `short` contract units, shared pro rata over the legs.
     const riskAt = short => {
       const k = full > 0 ? short / full : 0;
@@ -558,7 +583,7 @@ export function proposal(holdings, c, rules = RULES, books = {}, phoenix = null)
     const riskLeft = unrelated || short == null ? null : riskAt(short);
     // Share of the holdings that the lot-rounded target short covers.
     const cover = unrelated || !(full > 0) ? null : target / full;
-    return {symbol, legs: g.legs, lot, want, target, current, change, result, order, note, unrelated, tooSmall, exposure, mid,
+    return {symbol, legs: g.legs, lot, want, target, current, change, result, order, note, unrelated, tooSmall, smallChange, covered, exposure, mid,
       matched, left: matched == null ? null : exposure - matched, cover,
       riskBefore: unrelated ? null : g.legs.reduce((a, l) => a + l.risk, 0), riskLeft,
       targetMatched: unrelated ? null : target * mid, targetRiskLeft: unrelated ? null : riskAt(target),
@@ -576,8 +601,9 @@ export function proposal(holdings, c, rules = RULES, books = {}, phoenix = null)
     riskBefore: hedgedRows.reduce((a, r) => a + r.riskBefore, 0),
     riskLeft: hedgedRows.every(r => r.riskLeft != null) ? hedgedRows.reduce((a, r) => a + r.riskLeft, 0) : null,
     tooSmall: rows.filter(r => r.tooSmall).length};
-  return {known, status: phoenix?.status ?? null, error: known ? null : phoenix?.error || "Phoenix positions were not read.", rows, totals, unhedged,
-    uncovered: unhedged.reduce((a, u) => a + u.usd, 0)};
+  const uncoveredNoOrder = unhedged.reduce((a, u) => a + u.usd, 0), uncoveredHedged = shortfall.reduce((a, u) => a + u.usd, 0);
+  return {known, status: phoenix?.status ?? null, error: known ? null : phoenix?.error || "Phoenix positions were not read.", rows, totals, unhedged, shortfall,
+    uncoveredNoOrder, uncoveredHedged, uncovered: uncoveredNoOrder + uncoveredHedged};
 }
 
 // The hedge chosen for a holding today, for its badge. differs: the holding has a direct market but the

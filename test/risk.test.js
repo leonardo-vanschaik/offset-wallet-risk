@@ -429,6 +429,60 @@ test("combined order: orders below the minimum value are listed as too small to 
   assert.equal(proposal([holding({notional: 1})], 1, RULES, {SOL: rawBook(1e6, [], 0.001)}, NO_POSITIONS).rows[0].tooSmall, false);
 });
 
+test("left unhedged today uses the held-out definition: both figures agree when prices and choices agree", () => {
+  // X: proxy, beta 1.2, notional 1200 = the beta-matched value, so a full-size short covers all of it.
+  const x = holding({notional: 1200});
+  // J: direct, 5/3 units at $600 = $1,000. JUP trades in whole lots, so a full short of 1 covers 60%.
+  const jup = () => {
+    const h = {...holding({kind: "direct", r2: 1, notional: 600}), symbol: "J"};
+    for (const leg of [h.direct.today, h.direct.replay]) Object.assign(leg, {qty: 1, full: 5 / 3});
+    return h;
+  };
+  const weak = {...holding({r2: 0.1}), symbol: "W"};
+  const none = {symbol: "N", kind: "none", usd: 30, reason: "CoinGecko has no coin ID for this mint."};
+  const cash = {symbol: "USDC", kind: "cash", usd: 500};
+  const books = {SOL: rawBook(1e6), JUP: rawBook(1e6, [], 1)};
+  const wallet = () => [x, jup(), weak, none, cash];
+  const heldOutLeft = c => { const s = strategies(wallet(), c, RULES, books).find(s => s.id === "rule"); return s.open + s.unassessed; };
+  // Half coverage: half of X is unhedged, J's half-size short rounds to 0 lots, W has no attractive hedge, N cannot be assessed.
+  const half = proposal(wallet(), 0.5, RULES, books, NO_POSITIONS);
+  assert.ok(Math.abs(half.uncovered - (500 + 1000 + 1000 + 30)) < 1e-6, "today " + half.uncovered);
+  assert.ok(Math.abs(half.uncovered - heldOutLeft(0.5)) < 1e-6, "held-out " + heldOutLeft(0.5));
+  assert.ok(Math.abs(half.uncoveredHedged - 500) < 1e-6); assert.ok(Math.abs(half.uncoveredNoOrder - 2030) < 1e-6);
+  assert.deepEqual(half.shortfall.map(u => [u.symbol, Math.round(u.usd), u.share]), [["X", 500, 0.5]]);
+  assert.deepEqual(half.unhedged.map(u => [u.symbol, u.why]).sort(), [["J", "below one Phoenix lot"], ["N", "cannot be assessed"], ["W", "no attractive hedge"]]);
+  // Full coverage: X is fully covered, J keeps the 40% that lot rounding leaves.
+  const full = proposal(wallet(), 1, RULES, books, NO_POSITIONS);
+  assert.ok(Math.abs(full.uncovered - (400 + 1000 + 30)) < 1e-6, "today " + full.uncovered);
+  assert.ok(Math.abs(full.uncovered - heldOutLeft(1)) < 1e-6, "held-out " + heldOutLeft(1));
+  assert.deepEqual(full.shortfall.map(u => [u.symbol, Math.round(u.usd)]), [["J", 400]]);
+  // An order the book cannot fill covers nothing, in both figures.
+  const thin = proposal(pair(), 1, RULES, {SOL: rawBook(10)}, NO_POSITIONS);
+  const thinHeld = strategies(pair(), 1, RULES, {SOL: rawBook(10)}).find(s => s.id === "rule");
+  assert.equal(thin.uncovered, 2000); assert.equal(thinHeld.open, 2000);
+  assert.ok(thin.unhedged.every(u => u.why === "book cannot fill the order"));
+});
+
+test("combined order: an existing short near the target keeps the holding hedged when the remaining change is too small", () => {
+  // Target 10 SOL (beta 1.2 x $1,000 / 100). One lot is 0.001 SOL, worth $0.10.
+  const at = pos => proposal([holding()], 1, RULES, {SOL: rawBook(1e6, [], 0.001)}, {...NO_POSITIONS, positions: {SOL: pos}});
+  const exact = at(-10), near = at(-9.995), far = at(-9.9);
+  const r = near.rows[0];
+  assert.equal(r.tooSmall, false); assert.equal(r.smallChange, true);
+  assert.equal(r.change, 0); assert.equal(r.result, -9.995); assert.equal(r.order, null);
+  assert.match(r.note, /Remaining change too small to trade/); assert.match(r.note, /\$0\.50/);
+  assert.ok(Math.abs(r.matched - 999.5) < 1e-9);
+  assert.ok(r.riskLeft >= exact.rows[0].riskLeft && r.riskLeft < far.rows[0].riskLeft + 1, "risk left " + r.riskLeft);
+  assert.ok(Math.abs(near.totals.riskBefore - exact.totals.riskBefore) < 1e-9, "the row stays in the totals");
+  assert.equal(near.totals.tooSmall, 0);
+  assert.equal(near.unhedged.length, 0, "the holding is not listed as having no order");
+  assert.ok(Math.abs(near.uncovered - 0.5) < 1e-9, "only the 0.005 SOL gap is uncovered: " + near.uncovered);
+  assert.equal(far.rows[0].change, -0.1); assert.equal(far.rows[0].smallChange, false);
+  // A whole target under the minimum is still too small to trade, and its holding has no order.
+  const tiny = proposal([holding({notional: 0.5})], 1, RULES, {SOL: rawBook(1e6, [], 0.001)}, NO_POSITIONS);
+  assert.equal(tiny.rows[0].tooSmall, true); assert.equal(tiny.unhedged[0].why, "order too small to trade");
+});
+
 test("combined order: holdings left unhedged today are named with a reason", () => {
   const weak = {...holding({r2: 0.1}), symbol: "W"};
   const none = {symbol: "N", kind: "none", usd: 30, reason: "CoinGecko has no coin ID for this mint."};
@@ -452,7 +506,10 @@ test("proxy rejection: each reason states the actual cause and size", () => {
   // Positive beta but below one lot: the message gives the size in SOL and dollars.
   const small = proxyProblem({ref: "SOL", beta: 0.05, full: 0.0042, qty: 0, lot: 0.01, price: 140}, "today");
   assert.match(small, /0\.0042 SOL/); assert.match(small, /\$0\.59/); assert.match(small, /0\.01 SOL/); assert.match(small, /beta 0\.05/);
-  assert.match(proxyProblem({ref: "BTC", beta: 1, full: 0.00004, qty: 0, lot: 0.0001, price: 90000}, "fit-window"), /fit-window/);
+  const old = proxyProblem({ref: "BTC", beta: 1, full: 0.00004, qty: 0, lot: 0.0001, price: 90000}, "fit-window");
+  assert.match(old, /proxy size at the end of the fit window is 0\.00004 BTC/); assert.doesNotMatch(old, /fit-window/);
+  const oldBeta = proxyProblem({ref: "SOL", beta: -0.2, full: -0.01, qty: 0, lot: 0.01, price: 140}, "fit-window");
+  assert.match(oldBeta, /the fit with SOL over the fit window has beta -0\.20/); assert.doesNotMatch(oldBeta, /fit-window/);
   assert.equal(proxyProblem({ref: "SOL", beta: 1.1, full: 0.1, qty: 0.1, lot: 0.01, price: 140}, "today"), null);
   // With no route at all, the verdict gives that reason instead of repeating the route class.
   const h = {...holding(), proxy: null, proxyRejected: small, reason: "No Phoenix market for this asset. Only a SOL or BTC proxy can be modeled."};
