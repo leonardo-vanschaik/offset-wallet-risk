@@ -36,6 +36,8 @@ CoinGecko data decides which route a holding gets and how large any hedge is.
 
 [Data provided by CoinGecko](https://www.coingecko.com/en/api).
 
+Following the [CoinGecko attribution guide](https://brand.coingecko.com/resources/attribution-guide), the page puts a linked text attribution next to each chart and data table that shows CoinGecko data: the route summary, the held-out chart, the wallet strategy table, the proposed change, the holdings list and each holding's comparison and walk-forward tables. Phoenix data (marks, funding, order books, positions) is named as Phoenix, not CoinGecko.
+
 ## How Solana is used
 
 The wallet query is read-only and scoped to Solana mints. Hedge routes come from Phoenix, the Solana perpetuals exchange, through its public API:

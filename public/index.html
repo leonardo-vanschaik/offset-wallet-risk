@@ -10,7 +10,7 @@
 <p id="status" role="status">Loading portfolio data...</p>
 <p id="banner" class="banner" hidden></p>
 
-<section id="summary" class="card" hidden><div class="heading"><div><div class="eyebrow">WHAT YOU HOLD</div><h2>Coverage by route</h2></div><span id="scope"></span></div><div id="classes" class="classes"></div></section>
+<section id="summary" class="card" hidden><div class="heading"><div><div class="eyebrow">WHAT YOU HOLD</div><h2>Coverage by route</h2></div><span id="scope"></span></div><div id="classes" class="classes"></div><p class="attr">Wallet balances, mints and values: <a href="https://www.coingecko.com/en/api" target="_blank" rel="noreferrer">Powered by CoinGecko API</a>.</p></section>
 
 <section class="grid" id="desk" hidden>
 <aside class="card"><h2>Hedge settings</h2>
@@ -21,9 +21,9 @@
 <div class="timeline" aria-hidden="true"><div class="seg fit"><span>Fit</span><b id="fitDates"></b></div><div class="seg test"><span>Held-out test</span><b id="testDates"></b></div></div>
 <p class="sub" id="windowText"></p>
 <canvas id="plot" role="img" aria-label="Cumulative dollar change in the held-out window for each strategy"></canvas>
-<div class="key" id="key"></div>
+<div class="key" id="key"></div><p class="attr">Spot prices in the chart: <a href="https://www.coingecko.com" target="_blank" rel="noreferrer">Price data by CoinGecko</a>. Hedge legs use Phoenix daily marks and funding.</p>
 <div class="table-wrap"><table id="strategies"><caption class="sr">Wallet strategies over the held-out window</caption><thead><tr><th scope="col">Strategy</th><th scope="col">14-day change</th><th scope="col">Typical daily swing</th><th scope="col">Worst day</th><th scope="col" id="eventHead">Event day</th><th scope="col">Trading cost</th><th scope="col">Funding</th><th scope="col">Left unhedged</th></tr></thead><tbody></tbody></table></div>
-<p class="sub" id="eventText"></p></article>
+<p class="sub" id="eventText"></p><p class="attr">Spot prices and the SOL event day: <a href="https://www.coingecko.com" target="_blank" rel="noreferrer">Data provided by CoinGecko</a>. Hedge marks, funding and order books: Phoenix public API.</p></article>
 </section>
 
 <section id="proposal" class="card" hidden><div class="heading"><div><div class="eyebrow">PROPOSED CHANGE</div><h2>One order per Phoenix market</h2></div><span id="proposalScope"></span></div>
@@ -31,9 +31,9 @@
 <div class="table-wrap"><table id="orders"><caption class="sr">Proposed change per Phoenix market, netted across holdings and existing positions</caption><thead><tr><th scope="col">Market</th><th scope="col">Current position</th><th scope="col">Change</th><th scope="col">Resulting position</th><th scope="col">Cost, trade and 14-day funding</th><th scope="col">Exposure left after</th></tr></thead><tbody></tbody></table></div>
 <ul id="orderNotes" class="order-notes"></ul>
 <p class="sub" id="proposalText"></p>
-</section>
+<p class="attr">Holding values behind the exposure: <a href="https://www.coingecko.com" target="_blank" rel="noreferrer">Price data by CoinGecko</a>. Positions, order books, fees and funding: Phoenix public API.</p></section>
 
-<section id="assets" class="card" hidden><div class="heading"><div><div class="eyebrow">EVERY HOLDING</div><h2>Holdings by value</h2></div><span id="count"></span></div><div id="list"></div><details id="dust" hidden><summary id="dustLabel"></summary><div id="dustList"></div></details></section>
+<section id="assets" class="card" hidden><div class="heading"><div><div class="eyebrow">EVERY HOLDING</div><h2>Holdings by value</h2></div><span id="count"></span></div><p class="attr">Balances, prices and coin IDs: <a href="https://www.coingecko.com" target="_blank" rel="noreferrer">Data provided by CoinGecko</a>.</p><div id="list"></div><details id="dust" hidden><summary id="dustLabel"></summary><div id="dustList"></div></details></section>
 
 <details id="method" class="card"><summary>How this works</summary>
 <p><b>Identify.</b> CoinGecko wallet balances give each mint, its coin ID, decimals and balance. The example uses illustrative quantities and resolves its mints the same way. A token without a coin ID cannot be assessed. A token using a well-known symbol without a recognized mint is flagged as a possible imitation. A stablecoin counts as cash only if its mint matches the contract CoinGecko lists.</p>

@@ -89,6 +89,8 @@ tbody th{white-space:normal;min-width:9em}.holding-top .value{grid-column:2;grid
 nav{margin-left:0;width:100%;padding-bottom:8px}header{gap:10px;padding-top:10px}}
 
 .walkthrough{width:100%;height:auto;max-height:72vh;background:#0c120e;border-radius:14px}
+.attr{font-size:12px;color:var(--soft);margin:6px 0 0;overflow-wrap:anywhere}.attr a{color:var(--text)}
+#assets .attr{margin:-6px 0 10px}
 .order-notes{list-style:none;padding:0;margin:8px 0;font-size:12px;color:var(--soft)}.order-notes li{padding:3px 0}.order-notes b{color:var(--text)}
 @media(max-width:760px){#orders thead{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
 #orders tr{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:2px 12px;border-bottom:1px solid var(--line);padding:8px 0}

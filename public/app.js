@@ -100,6 +100,7 @@ function row(h) {
     more.append(ul);
   }
   if (h.proxy && h.walk?.length) more.append(walkTable(h));
+  if (h.path) more.append(attribution("Spot and proxy prices in these tables: ", "Data provided by CoinGecko", ". Hedge marks, funding and order books: Phoenix public API."));
   more.append(node("p", (h.tokenType === "native" ? "Native SOL (no token mint)" : "Mint " + h.mint) + " · CoinGecko ID " + (h.coin || "none") + (Number.isFinite(h.decimals) ? " · " + h.decimals + " decimals" : ""), "mono sub"));
   wrap.append(more);
   return wrap;
@@ -121,6 +122,13 @@ function walkTable(h) {
   }
   t.append(body); scroll.append(t); box.append(scroll);
   return box;
+}
+
+function attribution(before, label, after) {
+  const p = node("p", before, "attr"), a = node("a", label);
+  a.href = "https://www.coingecko.com"; a.target = "_blank"; a.rel = "noreferrer";
+  p.append(a, document.createTextNode(after));
+  return p;
 }
 
 // Proposed change: one order per Phoenix market, netted across holdings and existing Phoenix positions.
