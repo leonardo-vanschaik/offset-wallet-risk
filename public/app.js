@@ -1,4 +1,4 @@
-import {decide, fillableCoverage, heldOut, RULES, strategies, TEST} from "/risk.js";
+import {decide, fillableCoverage, heldOut, proposal, RULES, strategies, TEST} from "/risk.js";
 const $ = id => document.getElementById(id);
 const money = n => {
   if (!Number.isFinite(n)) return "n/a";
@@ -47,6 +47,7 @@ async function load(wallet, push = true) {
     $("banner").textContent = "Illustrative holdings: the quantities are made up to show each case. Prices, Phoenix markets, order books and funding are real" + (data.source === "snapshot" ? " as saved on " + day(data.end) + (data.note ? " (" + data.note + ")" : "") : "") + ".";
     for (const id of ["summary", "assets"]) $(id).hidden = false;
     $("desk").hidden = !data.holdings.some(h => h.path);
+    $("proposal").hidden = $("desk").hidden && !Object.keys(data.phoenix?.positions || {}).length;
     drawSummary(); drawRows(); render();
   } catch (e) {
     if (index === request) $("status").textContent = e.message + (report ? " The previous result is still shown." : "");
@@ -122,13 +123,60 @@ function walkTable(h) {
   return box;
 }
 
+// Proposed change: one order per Phoenix market, netted across holdings and existing Phoenix positions.
+const position = (q, sym) => q == null ? "Not read" : q === 0 ? "None" : (q < 0 ? "Short " : "Long ") + qty(Math.abs(q)) + " " + sym;
+function drawProposal(c, rules) {
+  const p = proposal(report.holdings, c, rules, report.books || {}, report.phoenix);
+  const ph = report.phoenix;
+  $("phoenixStatus").textContent = !p.known
+    ? (p.error || "Phoenix positions were not read.") + " The changes below are not netted against any existing position. Check your Phoenix account before you act."
+    : ph.status === "example" ? "Illustrative example: there is no wallet, so no Phoenix account was read. Current positions are zero."
+    : ph.status === "uninitialized" ? "This wallet has no Phoenix trader account. Current positions are zero."
+    : "Existing Phoenix positions read from the public trader state (trader account 0, cross and isolated subaccounts). Resting orders are listed but not netted.";
+  $("phoenixStatus").className = "sub" + (p.known ? "" : " flag block");
+  $("proposalScope").textContent = Math.round(c * 100) + "% coverage";
+  const body = $("orders").tBodies[0];
+  const notes = [];
+  body.replaceChildren(...p.rows.map(r => {
+    const tr = node("tr"); tr.append(node("th", r.symbol));
+    const o = r.order;
+    const labels = [...$("orders").tHead.rows[0].cells].slice(1).map(c => c.textContent);
+    const cells = [cell(position(r.current, r.symbol)),
+      cell(r.change === 0 ? "No change" : (r.change < 0 ? "Sell " : "Buy ") + qty(Math.abs(r.change)) + " " + r.symbol),
+      cell(r.result == null ? "Not read" : position(r.result, r.symbol)),
+      cell(!o ? "None" : o.noBook ? "No book" : !o.fillable ? "Not fillable" : o.total >= 0 ? money(o.total) : money(-o.total) + " earned"),
+      cell(Number.isFinite(r.left) ? (r.left < 0 ? money(-r.left) + " net short" : money(r.left)) : "n/a")];
+    // Phones show each market as a labeled block (see style.css), so every value stays visible.
+    cells.forEach((td, i) => { td.dataset.label = labels[i]; });
+    tr.append(...cells);
+    const li = node("li"); li.append(node("b", r.symbol + ". "));
+    const parts = [];
+    if (r.legs.length) parts.push("Sum of " + r.legs.map(l => l.symbol + " (" + (l.kind === "direct" ? "direct" : "proxy, beta " + l.beta.toFixed(2)) + ")").join(", ") + ": " + qty(r.want) + " " + r.symbol + ", rounded down to whole lots of " + r.lot + " gives a target short of " + qty(r.target) + ".");
+    else parts.push("No holding routes a hedge to this market. The existing position is shown so that the exposure is complete.");
+    if (r.note) parts.push(r.note);
+    if (o && o.fillable) parts.push((o.side === "sell" ? "Sell " : "Buy ") + qty(o.qty) + " at " + o.bps.toFixed(1) + " bps impact plus " + (o.fee * 100).toFixed(3) + "% taker fee: " + money(o.trade) + ". Funding over " + TEST + " days at today's rate: " + paid(o.funding ?? 0) + ".");
+    else if (o && !o.noBook) parts.push("Today's book cannot fill " + qty(o.qty) + " " + r.symbol + ". The largest size it fills is " + qty(o.maxQty) + (o.maxTrade != null ? ", for " + money(o.maxTrade) + " in fee and impact." : "."));
+    if (r.open && (r.open.sell || r.open.buy)) parts.push("Resting orders not netted: sell " + qty(r.open.sell) + ", buy " + qty(r.open.buy) + ". They can change the position.");
+    li.append(document.createTextNode(parts.join(" ")));
+    notes.push(li);
+    return tr;
+  }));
+  if (!p.rows.length) body.append((() => { const tr = node("tr"); const td = cell("No hedge is proposed at this coverage and cost limit."); td.colSpan = 6; tr.append(td); return tr; })());
+  $("orderNotes").replaceChildren(...notes);
+  $("proposalText").textContent = "Each order is priced once against today's Phoenix book, so holdings that share a market share its depth. " +
+    "Exposure left after is the beta-matched holding value minus the resulting short at the book mid; a proxy short covers that value but removes only part of the risk. " +
+    "Not covered by any order: " + money(p.uncovered) + " (holdings with no attractive hedge, no data, or no route). Cash is excluded. " +
+    "The rows per holding below explain each choice. No order is placed.";
+}
+
 function compare(h, c, rules) {
   const today = decide(h, c, rules, "today");
   const t = node("table"), head = node("tr");
   for (const x of ["", "No hedge", "Direct", "Proxy"]) head.append(node("th", x));
   t.append(node("caption", "Routes compared for " + h.symbol, "sr"));
   const note = node("p", "Held-out rows use " + day(report.test.start) + " to " + day(report.test.end) + ". Today rows use the latest 60 days. " +
-    "Fill and trading cost use today's Phoenix order book in every row, because historical books are not available. A size the book cannot fill shows no result.", "sub table-note");
+    "Fill and trading cost use today's Phoenix order book in every row, because historical books are not available. A size the book cannot fill shows no result. " +
+    "These rows price this holding's hedge alone. The wallet table and Proposed change combine every leg on the same market into one order.", "sub table-note");
   { const th = node("thead"); th.append(head); t.append(th); }
   const body = node("tbody");
   const legs = {direct: h.direct, proxy: h.proxy};
@@ -174,18 +222,20 @@ function render() {
   for (const el of document.querySelectorAll("[data-verdict]")) {
     const h = report.holdings[Number(el.dataset.verdict)];
     const d = decide(h, c, rules, "today");
-    el.textContent = "Today: " + d.text;
+    const leg = (d.choice === "direct" || d.choice === "proxy") ? h[d.choice].today : null;
+    el.textContent = "Today: " + d.text + (leg ? " Netted into the " + leg.instrument + " order under Proposed change." : "");
     el.className = "verdict " + (d.choice === "direct" || d.choice === "proxy" ? "go" : "stop");
   }
   for (const el of document.querySelectorAll("[data-compare]")) {
     const h = report.holdings[Number(el.dataset.compare)];
     el.replaceChildren(compare(h, c, rules));
   }
+  if (!$("proposal").hidden) drawProposal(c, rules);
   if ($("desk").hidden) return;
   $("fitDates").textContent = day(report.fit.start) + " to " + day(report.fit.end);
   $("testDates").textContent = day(report.test.start) + " to " + day(report.test.end);
   $("windowText").textContent = "Hedge sizes are fixed on " + day(report.fit.end) + " from the fit window. The chart shows only the held-out days, which no fit used.";
-  const plans = strategies(report.holdings, c, rules);
+  const plans = strategies(report.holdings, c, rules, report.books || {});
   const ev = report.event;
   $("eventHead").textContent = ev ? "SOL " + (ev.change * 100).toFixed(1) + "% day" : "Event day";
   const body = $("strategies").tBodies[0]; body.replaceChildren();
@@ -198,6 +248,7 @@ function render() {
   $("eventText").textContent = (ev ? "Largest SOL move in the test window: " + day(ev.from) + " to " + day(ev.to) + " UTC closes, " + (ev.change * 100).toFixed(1) + "% (CoinGecko daily prices). " : "") +
     "Left unhedged is the holding value not covered by a placed hedge: the uncovered share of each hedged holding (100% minus coverage), holdings with no hedge or a hedge the book cannot fill, and holdings that cannot be assessed. " +
     "A proxy hedge covers its beta-matched value but removes only part of the risk. Typical daily swing is the root mean square of daily dollar changes. " +
+    "Legs on the same Phoenix market are summed into one order, rounded down to whole lots and priced once. " +
     "Fill and trading cost use today's Phoenix order book, not the book on those dates, because historical books are not available.";
   last = [plans, ev];
   draw(plans, ev);

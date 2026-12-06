@@ -1,6 +1,6 @@
 import {readFile} from "node:fs/promises";
-import {split, bookSteps, classify, roundLots, RULES, STABLE, DAY, dailyFunding, daily, FIT, fit, HISTORY, pickProxy, quality, REF_COINS, REFS, replay,
-  SOL_MINT, TEST, walkForward, WSOL_MINT} from "./risk.js";
+import {split, bookSteps, classify, roundLots, RULES, STABLE, DAY, dailyFunding, daily, FIT, fit, HISTORY, phoenixPositions, pickProxy, quality, REF_COINS, REFS,
+  replay, SOL_MINT, TEST, walkForward, WSOL_MINT} from "./risk.js";
 
 // Illustrative quantities only. Every row is identified by mint, like a wallet row.
 export const EXAMPLE = [
@@ -104,6 +104,8 @@ const marks = () => cached("marks", 60_000, async () => new Map(((await phx("/v1
 const book = sym => cached("book:" + sym, 30_000, () => phx("/v1/view/orderbook/" + encodeURIComponent(sym)));
 const funding = (sym, end) => cached("funding:" + sym + ":" + end, 600_000, async () =>
   (await phx(`/v1/funding/${encodeURIComponent(sym)}/rates?startTime=${end - 2 * TEST * DAY}&endTime=${Date.now()}`)).rates || []);
+// Existing Phoenix positions and resting orders of the wallet (public, no key; trader account index 0).
+const traderState = owner => phx("/v1/trader/state/" + encodeURIComponent(owner));
 const candles = (sym, end) => cached("candles:" + sym + ":" + end, 600_000, () =>
   phx(`/v1/candles/${encodeURIComponent(sym)}?timeframe=1d&startTime=${end - (TEST + 2) * DAY}`));
 
@@ -234,6 +236,18 @@ async function loadReport(owner) {
   const ctx = {end, markets: list, marks: markMap, refs, refLast, refMarkets};
   const holdings = await pool(analyzed, 4, row => analyze(row, ctx).catch(e => ({...row, kind: "none", reason: "Cannot be assessed: " + e.message, flags: [], checks: []})));
   for (const row of skipped) holdings.push({...row, usd: row.value, kind: "none", reason: `Not analyzed. Only the ${MAX_ANALYZED} largest priced holdings are scanned.`, flags: [], checks: []});
+  // Raw books for every market a hedge leg uses, so legs on the same market are priced as one order.
+  const symbols = new Set(holdings.flatMap(h => ["direct", "proxy"].flatMap(k => [h[k]?.replay?.instrument, h[k]?.today?.instrument])).filter(Boolean));
+  const books = {};
+  await Promise.all([...symbols].map(async sym => {
+    const m = list.find(x => x.symbol === sym), b = await book(sym).catch(() => null);
+    if (m && Array.isArray(b?.bids) && Array.isArray(b?.asks))
+      books[sym] = {bids: b.bids, asks: b.asks, fee: m.takerFee, lot: 10 ** -(m.baseLotsDecimals ?? 0), lotDecimals: m.baseLotsDecimals ?? 0};
+  }));
+  // The wallet's existing Phoenix positions. A failed read is reported and nothing is netted.
+  const phoenix = owner
+    ? await traderState(owner).then(s => phoenixPositions(s, list, owner)).catch(e => ({ok: false, error: "Phoenix positions could not be read: " + e.message}))
+    : {ok: true, status: "example", positions: {}, orders: {}};
   const sol = refs.SOL ? refs.SOL.slice(-TEST - 1) : [];
   let event = null;
   for (let i = 1; i < sol.length; i++) {
@@ -242,7 +256,7 @@ async function loadReport(owner) {
   }
   return {source: owner ? "wallet" : "example", readAt: new Date().toISOString(), end,
     fit: {start: end - (TEST + FIT) * DAY, end: end - TEST * DAY}, test: {start: end - TEST * DAY, end}, today: {start: end - FIT * DAY, end},
-    count, returned: rows.length, totalUsd, analyzed: analyzed.length, event, holdings};
+    count, returned: rows.length, totalUsd, analyzed: analyzed.length, event, holdings, books, phoenix};
 }
 export async function report(owner) {
   try {

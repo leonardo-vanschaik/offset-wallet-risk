@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {bookSteps, classify, DAY, daily, dailyFunding, decide, fillableCoverage, FIT, fit, forwardCost, heldOut, impact, legCost, multiplier, quality,
-  replay, residual, roundLots, RULES, SOL_MINT, split, STEPS, strategies, TEST, THRESHOLDS, walkForward} from "../risk.js";
+import {bookSteps, classify, DAY, daily, dailyFunding, decide, fillableCoverage, FIT, fit, forwardCost, heldOut, impact, legCost, multiplier, phoenixPositions,
+  priceOrder, proposal, quality, replay, residual, roundLots, RULES, SOL_MINT, split, STEPS, strategies, TEST, THRESHOLDS, walkForward} from "../risk.js";
 
 const JUP_MINT = "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN";
 const market = (symbol, coin, extra = {}) => ({symbol, marketStatus: "active", baseLotsDecimals: 2, takerFee: 0.00035,
@@ -137,12 +137,17 @@ function holding({r2 = 0.8, beta = 1.2, walkSq = 0.6, windows = 6, fillable = tr
   unverified = false, notional = 1000} = {}) {
   const side = Array.from({length: STEPS}, (_, i) => i < fillSteps ? 10 : null);
   const book = {entry: side, exit: [...side]};
-  const leg = {instrument: kind === "proxy" ? "SOL" : "JUP", ref: "SOL", beta, r2, unverified, notional, fee: 0.00035, book, dailyRate: rate};
+  // Hedge price 100, so qty is notional / 100 contracts.
+  const leg = {instrument: kind === "proxy" ? "SOL" : "JUP", ref: "SOL", beta, r2, unverified, notional, qty: notional / 100, fee: 0.00035, book, dailyRate: rate};
   const replayLeg = {...leg, notionals: Array(TEST + 1).fill(notional), path: Array.from({length: TEST + 1}, (_, i) => -i * 10 * notional / 1000), funding: {perDay: Array(TEST).fill(rate)}};
   return {symbol: "X", kind, usd: 1000, stats: {today: {usd: 1000, sigma: 0.05}, replay: {usd: 1000, sigma: 0.05}},
     path: {spot: Array.from({length: TEST + 1}, (_, i) => i * 10)},
     walk: Array.from({length: windows}, (_, w) => ({window: w, sqRemoved: walkSq})), [kind === "proxy" ? "proxy" : "direct"]: {today: leg, replay: replayLeg}};
 }
+// A raw Phoenix book around mid 100. Each side is [price, size] levels. One level at 99.9 / 100.1 costs 10 bps.
+const rawBook = (depth, extra = [], lot = 0.01) => ({bids: [[99.9, depth], ...extra.map(([p, q]) => [100 - p, q])],
+  asks: [[100.1, depth], ...extra.map(([p, q]) => [100 + p, q])], fee: 0.00035, lot});
+const BOOKS = {SOL: rawBook(1e6), JUP: rawBook(1e6)};
 
 test("decision: weak correlation, thin books, high cost and unverified contracts are not attractive", () => {
   assert.equal(decide(holding(), 1).choice, "proxy");
@@ -196,27 +201,118 @@ test("held-out route results: a trade the book cannot fill shows no result numbe
 
 test("wallet strategies: unfillable and unverified hedges stay unhedged", () => {
   const h = holding({kind: "direct", r2: 1});
-  const [none, direct] = strategies([h], 1);
+  const [none, direct] = strategies([h], 1, RULES, BOOKS);
   assert.equal(none.end, 140); assert.equal(direct.hedged, 1000);
   assert.ok(Math.abs(direct.end - (140 - 140 - legCost(h.direct.replay, 1).total)) < 1e-9);
-  assert.equal(strategies([holding({kind: "direct", r2: 1, fillable: false})], 1)[1].hedged, 0);
-  assert.equal(strategies([holding({kind: "direct", r2: 1, unverified: true})], 1)[1].hedged, 0);
-  const missing = strategies([h, {symbol: "Y", kind: "none", usd: 50}], 1);
+  assert.equal(strategies([holding({kind: "direct", r2: 1})], 1, RULES, {JUP: rawBook(1)})[1].hedged, 0, "the book holds 1 JUP, the order is 10");
+  assert.equal(strategies([holding({kind: "direct", r2: 1})], 1, RULES, {})[1].hedged, 0, "no book, no order");
+  assert.equal(strategies([holding({kind: "direct", r2: 1, unverified: true})], 1, RULES, BOOKS)[1].hedged, 0);
+  const missing = strategies([h, {symbol: "Y", kind: "none", usd: 50}], 1, RULES, BOOKS);
   assert.equal(missing[0].unassessed, 50);
 });
 
 test("wallet strategies: a partial hedge counts only the covered share as hedged", () => {
   // 5% coverage of a $1,000 direct holding hedges $50 and leaves $950 exposed.
-  const [none, direct] = strategies([holding({kind: "direct", r2: 1})], 0.05);
+  const [none, direct] = strategies([holding({kind: "direct", r2: 1})], 0.05, RULES, BOOKS);
   assert.ok(Math.abs(direct.hedged - 50) < 1e-9); assert.ok(Math.abs(direct.open - 950) < 1e-9);
   assert.equal(none.hedged, 0); assert.equal(none.open, 1000);
   // A beta-sized proxy at 5% hedges the same $50 of holding value.
-  const proxy = strategies([holding({beta: 1.2, notional: 1200})], 0.05)[2];
+  const proxy = strategies([holding({beta: 1.2, notional: 1200})], 0.05, RULES, BOOKS)[2];
   assert.ok(Math.abs(proxy.hedged - 50) < 1e-9); assert.ok(Math.abs(proxy.open - 950) < 1e-9);
   // A hedge rounded down to half the beta-matched size covers half the holding, even at full coverage.
-  const small = strategies([holding({beta: 1.2, notional: 600})], 1)[2];
+  const small = strategies([holding({beta: 1.2, notional: 600})], 1, RULES, BOOKS)[2];
   assert.ok(Math.abs(small.hedged - 500) < 1e-9); assert.ok(Math.abs(small.open - 500) < 1e-9);
-  for (const p of strategies([holding({kind: "direct", r2: 1})], 0.4)) assert.ok(Math.abs(p.hedged + p.open - 1000) < 1e-9, p.id);
+  for (const p of strategies([holding({kind: "direct", r2: 1})], 0.4, RULES, BOOKS)) assert.ok(Math.abs(p.hedged + p.open - 1000) < 1e-9, p.id);
+});
+
+// Two proxy holdings that both hedge with SOL, 8 contracts each at full coverage.
+// Alone, 8 contracts fill on the first level (99.9 / 100.1, 10 bps). Together, 16 contracts also take
+// 6 contracts at 99 / 101: (10 x 99.9 + 6 x 99) / 16 = 99.5625, so 43.75 bps.
+const twoBook = rawBook(10, [[1, 100]]);
+const pair = () => [holding({notional: 800}), {...holding({notional: 800}), symbol: "Y"}];
+const NO_POSITIONS = {ok: true, status: "active", positions: {}, orders: {}};
+
+test("combined order: two holdings on the same market share one book and one order", () => {
+  assert.ok(Math.abs(priceOrder(twoBook, "sell", 8).bps - 10) < 1e-9);
+  assert.ok(Math.abs(priceOrder(twoBook, "sell", 16).bps - 43.75) < 1e-9);
+  // Held-out wallet table: one 16-contract SOL order, priced once on entry and exit.
+  const proxy = strategies(pair(), 1, RULES, {SOL: twoBook})[2];
+  assert.equal(proxy.orders.length, 1); assert.equal(proxy.orders[0].symbol, "SOL"); assert.equal(proxy.orders[0].qty, 16);
+  const once = 2 * 1600 * (0.00035 + 0.004375), separate = 2 * 2 * 800 * (0.00035 + 0.001);
+  assert.ok(Math.abs(proxy.trade - once) < 1e-9, "priced as one order: " + proxy.trade);
+  assert.ok(proxy.trade > separate * 3, "pricing each leg alone would understate the cost");
+  // Today: one proposed SOL row with both holdings as its legs.
+  const p = proposal(pair(), 1, RULES, {SOL: twoBook}, NO_POSITIONS);
+  assert.equal(p.rows.length, 1);
+  const r = p.rows[0];
+  assert.equal(r.symbol, "SOL"); assert.equal(r.legs.length, 2); assert.equal(r.target, 16);
+  assert.equal(r.current, 0); assert.equal(r.change, -16); assert.equal(r.result, -16);
+  assert.equal(r.order.side, "sell"); assert.ok(Math.abs(r.order.bps - 43.75) < 1e-9); assert.equal(r.order.fillable, true);
+  assert.ok(Math.abs(r.order.trade - 1600 * (0.00035 + 0.004375)) < 1e-9);
+  // Exposure: beta 1.2 x $1,000 x 2 = $2,400. A 16-contract short at mid 100 covers $1,600.
+  assert.ok(Math.abs(r.exposure - 2400) < 1e-9); assert.ok(Math.abs(r.left - 800) < 1e-9);
+  // A combined order the book cannot fill reports the largest size it can fill, not a cost for the full size.
+  const thin = proposal(pair(), 1, RULES, {SOL: rawBook(10)}, NO_POSITIONS).rows[0];
+  assert.equal(thin.order.fillable, false); assert.equal(thin.order.maxQty, 10); assert.equal(thin.order.trade, null);
+  assert.ok(thin.order.maxTrade > 0);
+  assert.equal(strategies(pair(), 1, RULES, {SOL: rawBook(10)})[2].hedged, 0, "an unfillable combined order is not placed");
+});
+
+test("combined order: an existing Phoenix short reduces the change", () => {
+  const at = positions => proposal(pair(), 1, RULES, {SOL: twoBook}, {...NO_POSITIONS, positions}).rows[0];
+  const some = at({SOL: -5});
+  assert.equal(some.current, -5); assert.equal(some.change, -11); assert.equal(some.result, -16);
+  assert.equal(some.order.qty, 11); assert.ok(Math.abs(some.order.bps - (100 - (10 * 99.9 + 99) / 11) * 100) < 1e-9);
+  const more = at({SOL: -20});
+  assert.equal(more.change, 0); assert.equal(more.result, -20); assert.equal(more.order, null);
+  assert.match(more.note, /already/); assert.ok(Math.abs(more.left - (2400 - 2000)) < 1e-9);
+  const long = at({SOL: 3});
+  assert.equal(long.change, -19); assert.equal(long.result, -16);
+  // A position on a market no holding routes to still shows, with no change.
+  const other = proposal(pair(), 1, RULES, {SOL: twoBook}, {...NO_POSITIONS, positions: {BTC: -0.5}}).rows.find(r => r.symbol === "BTC");
+  assert.equal(other.current, -0.5); assert.equal(other.change, 0); assert.equal(other.legs.length, 0);
+});
+
+test("combined order: legs are summed first, then rounded down to whole Phoenix lots", () => {
+  const tiny = () => [holding({notional: 33.3}), {...holding({notional: 33.3}), symbol: "Y"}];   // 0.333 contracts each
+  const r = proposal(tiny(), 1, RULES, {SOL: rawBook(1e6)}, NO_POSITIONS).rows[0];
+  assert.equal(r.target, 0.66); assert.equal(r.change, -0.66);
+  assert.equal(strategies(tiny(), 1, RULES, {SOL: rawBook(1e6)})[2].orders[0].qty, 0.66);
+  const whole = proposal(tiny(), 1, RULES, {SOL: rawBook(1e6, [], 1)}, NO_POSITIONS).rows[0];
+  assert.equal(whole.target, 0); assert.equal(whole.change, 0); assert.equal(whole.order, null);
+  assert.match(whole.note, /below one Phoenix lot/);
+  assert.equal(strategies(tiny(), 1, RULES, {SOL: rawBook(1e6, [], 1)})[2].hedged, 0);
+  // Phoenix lots can be larger than one contract: kBONK has baseLotsDecimals -2, so a lot is 100.
+  assert.equal(roundLots(2_000_050, 100), 2_000_000);
+});
+
+test("combined order: when the Phoenix read fails, the page says so and does not net", () => {
+  const p = proposal(pair(), 1, RULES, {SOL: twoBook}, {ok: false, error: "Phoenix data unavailable (HTTP 503)."});
+  assert.equal(p.known, false); assert.match(p.error, /HTTP 503/);
+  const r = p.rows[0];
+  assert.equal(r.current, null); assert.equal(r.result, null); assert.equal(r.change, -16);
+  assert.match(r.note, /not read/);
+  assert.equal(proposal(pair(), 1, RULES, {SOL: twoBook}, null).known, false);
+});
+
+test("Phoenix trader state: positions summed over subaccounts in contract units, open orders kept apart", () => {
+  const markets = [{symbol: "SOL", baseLotsDecimals: 2}, {symbol: "kBONK", baseLotsDecimals: -2}];
+  const state = {authority: "W", snapshot: {capabilities: {state: "active"}, subaccounts: [
+    {subaccountIndex: 0, positions: [{symbol: "SOL", basePositionLots: "-300"}],
+      orders: [{symbol: "SOL", orders: [{side: "ask", sizeRemainingLots: "50", reduceOnly: false}, {side: "bid", sizeRemainingLots: "20", reduceOnly: true}]}]},
+    {subaccountIndex: 1, positions: [{symbol: "SOL", basePositionLots: "-100"}, {symbol: "kBONK", basePositionLots: "-5"}]},
+    {subaccountIndex: 2}]}};
+  const p = phoenixPositions(state, markets, "W");
+  assert.equal(p.ok, true); assert.equal(p.status, "active");
+  assert.deepEqual(p.positions, {SOL: -4, kBONK: -500});
+  assert.deepEqual(p.orders, {SOL: {sell: 0.5, buy: 0.2}});
+  assert.deepEqual(phoenixPositions({authority: "W", snapshot: {capabilities: {state: "uninitialized"}, subaccounts: []}}, markets, "W").positions, {});
+  assert.throws(() => phoenixPositions({authority: "W"}, markets, "W"), /subaccount/);
+  assert.throws(() => phoenixPositions(state, markets, "OTHER"), /another wallet/);
+  const bad = sub => ({authority: "W", snapshot: {capabilities: {state: "active"}, subaccounts: [sub]}});
+  assert.throws(() => phoenixPositions(bad({positions: "x"}), markets, "W"), /malformed/);
+  assert.throws(() => phoenixPositions(bad({positions: [{symbol: "ZZZ", basePositionLots: "1"}]}), markets, "W"), /unknown market ZZZ/);
+  assert.throws(() => phoenixPositions(bad({positions: [{symbol: "SOL", basePositionLots: "1.5"}]}), markets, "W"), /lots/);
 });
 
 test("offline example snapshot loads without a key and keeps its labels", async () => {
@@ -231,6 +327,10 @@ test("offline example snapshot loads without a key and keeps its labels", async 
     for (const kind of ["direct", "proxy", "cash", "none"]) assert.ok(r.holdings.some(h => h.kind === kind), kind);
     assert.ok(r.holdings.filter(h => h.walk).every(h => h.walk.every(w => Number.isFinite(w.sqRemoved))), "walk-forward windows carry sqRemoved");
     assert.ok(r.holdings.some(h => h.path && decide(h, 1).choice === "none"), "at least one hedge is not attractive");
+    assert.ok(r.books?.SOL?.bids?.length && r.books.SOL.lot === 0.01, "raw Phoenix books are saved for combined orders");
+    assert.ok(r.phoenix?.ok && r.phoenix.status === "example", "the example has no Phoenix account to read");
+    const p = proposal(r.holdings, 1, RULES, r.books, r.phoenix);
+    assert.equal(new Set(p.rows.map(x => x.symbol)).size, p.rows.length, "one row per market");
     await assert.rejects(report("11111111111111111111111111111111"), /CoinGecko key/);
   } finally { if (saved !== undefined) process.env.COINGECKO_API_KEY = saved; }
 });

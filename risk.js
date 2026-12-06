@@ -393,8 +393,110 @@ export function decide(h, c, rules = RULES, at = "today") {
   return {choice: "none", options, text: `No hedge is attractive.${others(null)}`};
 }
 
-// Combine holdings into wallet strategies over the held-out window at coverage c.
-export function strategies(holdings, c, rules = RULES) {
+// Price one market order of `qty` contract units against a raw Phoenix book {bids, asks, fee, lot}:
+// "sell" hits bids, "buy" lifts asks. trade is the taker fee plus impact versus mid, in USD. If the side
+// cannot fill qty, trade is null and maxQty (whole lots) is the most it can fill.
+export function priceOrder(book, side, qty) {
+  if (!book?.bids?.length || !book?.asks?.length) return {side, qty, fillable: false, noBook: true, maxQty: 0, bps: null, trade: null};
+  const levels = side === "sell" ? book.bids : book.asks;
+  const mid = (book.bids[0][0] + book.asks[0][0]) / 2, fee = book.fee ?? 0;
+  const bps = impact(levels, mid, qty);
+  const maxQty = roundLots(levels.reduce((a, [, q]) => a + q, 0), book.lot);
+  return {side, qty, mid, fee, bps, fillable: bps != null, maxQty, notional: qty * mid, trade: bps == null ? null : qty * mid * (fee + bps / 1e4)};
+}
+
+// Phoenix trader state (GET /v1/trader/state/{authority}, trader account index 0) to signed positions in
+// contract units per market, summed over the cross account and every isolated subaccount. Negative is
+// short. Resting orders are listed apart (sell and buy units) and never netted: they may not fill.
+// Throws when the response cannot be trusted, so the caller shows the failure and does not net.
+export function phoenixPositions(state, markets, owner) {
+  const snap = state?.snapshot;
+  if (!snap || !Array.isArray(snap.subaccounts)) throw Error("Phoenix trader state has no subaccount list.");
+  if (owner && state.authority !== owner) throw Error("Phoenix returned the state of another wallet.");
+  const decimals = new Map((markets || []).map(m => [m.symbol, m.baseLotsDecimals ?? 0]));
+  const lots = (symbol, v) => {
+    if (!decimals.has(symbol)) throw Error(`Phoenix position on unknown market ${symbol}.`);
+    const n = typeof v === "string" && /^-?\d+$/.test(v) ? Number(v) : typeof v === "number" ? v : NaN;
+    if (!Number.isSafeInteger(n)) throw Error(`Phoenix ${symbol} size is not a whole number of lots.`);
+    return n;
+  };
+  const pos = new Map(), ord = new Map();
+  for (const a of snap.subaccounts) {
+    if ((a.positions != null && !Array.isArray(a.positions)) || (a.orders != null && !Array.isArray(a.orders)))
+      throw Error("Phoenix trader state is malformed.");
+    for (const p of a.positions || []) pos.set(p.symbol, (pos.get(p.symbol) || 0) + lots(p.symbol, p.basePositionLots));
+    for (const g of a.orders || []) for (const o of Array.isArray(g.orders) ? g.orders : []) {
+      const n = lots(g.symbol, o.sizeRemainingLots);
+      if (!n) continue;
+      const x = ord.get(g.symbol) || {sell: 0, buy: 0};
+      x[o.side === "ask" ? "sell" : "buy"] += n; ord.set(g.symbol, x);
+    }
+  }
+  // Sum whole lots first, then convert once, so no floating point residue enters the netting.
+  const units = (symbol, n) => { const d = decimals.get(symbol); return Number((n / 10 ** d).toFixed(Math.max(0, d))); };
+  const positions = {}, orders = {};
+  for (const [k, n] of pos) if (n) positions[k] = units(k, n);
+  for (const [k, x] of ord) orders[k] = {sell: units(k, x.sell), buy: units(k, x.buy)};
+  return {ok: true, status: snap.capabilities?.state ?? "unknown", positions, orders};
+}
+
+const toLots = (x, lot) => Math.sign(x) * roundLots(Math.abs(x), lot);
+
+// Proposed change for today. Each holding's chosen hedge (decide at "today", coverage c) is summed into
+// one short per Phoenix market, rounded down to whole lots. The wallet's existing Phoenix position is
+// subtracted, and the remaining change is priced once against that market's book. An existing short at or
+// above the target gets no order (no buy-back is proposed). If the Phoenix read failed (phoenix.ok is not
+// true), current positions are unknown: the change is the full target and nothing is netted.
+export function proposal(holdings, c, rules = RULES, books = {}, phoenix = null) {
+  const known = phoenix?.ok === true;
+  const groups = new Map();
+  let uncovered = 0;
+  for (const h of holdings) {
+    if (!h.path) { if (h.kind !== "cash" && Number.isFinite(h.usd)) uncovered += h.usd; continue; }
+    const choice = decide(h, c, rules, "today").choice;
+    const usd = h.stats?.today?.usd || 0;
+    if (choice !== "direct" && choice !== "proxy") { uncovered += usd; continue; }
+    const leg = h[choice].today, beta = choice === "direct" ? 1 : leg.beta;
+    if (!groups.has(leg.instrument)) groups.set(leg.instrument, {legs: [], rate: leg.dailyRate ?? 0});
+    groups.get(leg.instrument).legs.push({symbol: h.symbol, kind: choice, qty: c * leg.qty, beta, usd, exposure: beta * usd});
+  }
+  if (known) for (const sym of Object.keys(phoenix.positions || {})) if (!groups.has(sym)) groups.set(sym, {legs: [], rate: 0});
+  const rows = [...groups].map(([symbol, g]) => {
+    const book = books?.[symbol], lot = book?.lot;
+    const want = g.legs.reduce((a, l) => a + l.qty, 0);
+    const target = lot > 0 ? roundLots(want, lot) : 0;
+    const current = known ? phoenix.positions?.[symbol] || 0 : null;
+    let change, result, note = "";
+    if (!known) { change = -target; result = null; note = "Existing Phoenix position not read. The change assumes none."; }
+    else if (current <= -target) { change = 0; result = current; if (target > 0) note = "Existing short already covers this target. No order proposed."; }
+    else { change = toLots(-target - current, lot); result = -target; }
+    if (want > 0 && !(lot > 0)) note = `No Phoenix ${symbol} book. No order can be priced.`;
+    else if (want > 0 && target === 0) note = `Combined size is below one Phoenix lot (${lot} ${symbol}).`;
+    let order = null;
+    if (change !== 0) {
+      const o = priceOrder(book, change < 0 ? "sell" : "buy", Math.abs(change));
+      // Funding over TEST days on the change: a short earns a positive rate, a long pays it.
+      const funding = o.mid ? g.rate * TEST * change * o.mid : null;
+      const max = !o.fillable && o.maxQty > 0 ? priceOrder(book, o.side, o.maxQty) : null;
+      order = {...o, funding, total: o.fillable ? o.trade + funding : null, maxTrade: max?.trade ?? null};
+    }
+    const mid = book?.bids?.length && book?.asks?.length ? (book.bids[0][0] + book.asks[0][0]) / 2 : NaN;
+    const exposure = g.legs.reduce((a, l) => a + l.exposure, 0);
+    // Exposure left after: beta-matched holding value less the resulting short at mid. Unknown positions
+    // count as none. A proxy short covers its beta-matched value but removes only part of the risk.
+    const after = result ?? change;
+    const left = exposure + after * mid;
+    return {symbol, legs: g.legs, lot, want, target, current, change, result, order, note, exposure, mid, left,
+      open: known ? phoenix.orders?.[symbol] || null : null};
+  });
+  return {known, status: phoenix?.status ?? null, error: known ? null : phoenix?.error || "Phoenix positions were not read.", rows, uncovered};
+}
+
+// Combine holdings into wallet strategies over the held-out window at coverage c. Legs that hedge on the
+// same Phoenix market are summed into one order, rounded down to whole lots and priced once against that
+// market's raw book (books[symbol]); an order the book cannot fill is not placed. Fill and impact use
+// today's book, because historical books are not available.
+export function strategies(holdings, c, rules = RULES, books = {}) {
   const assessed = holdings.filter(h => h.path);
   const len = assessed[0]?.path.spot.length || TEST + 1;
   const plans = [
@@ -406,22 +508,53 @@ export function strategies(holdings, c, rules = RULES) {
   return plans.map(plan => {
     const path = Array(len).fill(0);
     let cost = 0, trade = 0, funding = 0, hedged = 0, open = 0;
+    const groups = new Map();
     for (const h of assessed) {
-      const kind = c > 0 ? plan.pick(h) : null;
+      const kind = c > 0 ? plan.pick(h) : null, value = h.stats?.replay?.usd || 0;
       for (let i = 0; i < len; i++) path[i] += h.path.spot[i];
-      if (!kind) { open += h.stats?.replay?.usd || 0; continue; }
-      const leg = h[kind].replay, lc = legCost(leg, c);
-      // A hedge the Phoenix book cannot fill at this size is not counted as placed.
-      if (!lc.fillable) { open += h.stats?.replay?.usd || 0; continue; }
-      // Only the covered share counts as hedged: coverage c times the hedge's effective coverage.
-      const value = h.stats?.replay?.usd || 0, covered = c * effectiveCoverage(h, kind) * value;
-      hedged += covered; open += value - covered;
-      for (let i = 0; i < len; i++) path[i] += c * leg.path[i] - lc.path[i];
-      cost += lc.total; trade += lc.trade; funding += lc.funding;
+      if (!kind) { open += value; continue; }
+      const leg = h[kind].replay;
+      if (!groups.has(leg.instrument)) groups.set(leg.instrument, []);
+      groups.get(leg.instrument).push({h, kind, leg, value, q: c * (leg.qty ?? 0)});
+    }
+    const orders = [];
+    for (const [symbol, legs] of groups) {
+      const o = replayOrder(symbol, legs, books?.[symbol], len);
+      orders.push({symbol, qty: o.qty, placed: o.placed, reason: o.reason, trade: o.trade, funding: o.funding, legs: legs.length});
+      if (!o.placed) { for (const l of legs) open += l.value; continue; }
+      for (const l of legs) {
+        // Only the covered share counts as hedged: the placed fraction of the leg times its effective coverage.
+        const covered = Math.min(1, l.scale * effectiveCoverage(l.h, l.kind)) * l.value;
+        hedged += covered; open += l.value - covered;
+        for (let i = 0; i < len; i++) path[i] += l.scale * l.leg.path[i];
+      }
+      for (let i = 0; i < len; i++) path[i] -= o.path[i];
+      cost += o.total; trade += o.trade; funding += o.funding;
     }
     const daily = path.slice(1).map((v, i) => v - path[i]);
     const unassessed = holdings.filter(h => !h.path && h.kind !== "cash").reduce((a, h) => a + (h.usd || 0), 0);
     return {id: plan.id, label: plan.label, path, end: path.at(-1), rms: rms(daily), worst: Math.min(0, ...daily), daily,
-      cost, trade, funding, hedged, open, unassessed};
+      cost, trade, funding, hedged, open, unassessed, orders};
   });
+}
+
+// One combined short on one market over the held-out window. Sets l.scale on each leg: the fraction of
+// that leg's full-coverage size that the rounded order carries. Cost path as in legCost.
+function replayOrder(symbol, legs, book, len) {
+  const want = legs.reduce((a, l) => a + l.q, 0);
+  if (!book?.bids?.length || !(book.lot > 0)) return {placed: false, qty: 0, reason: "no book"};
+  const qty = roundLots(want, book.lot);
+  if (!(qty > 0)) return {placed: false, qty, reason: "below one lot"};
+  const entry = priceOrder(book, "sell", qty), exit = priceOrder(book, "buy", qty);
+  if (!entry.fillable || !exit.fillable) return {placed: false, qty, reason: "book cannot fill"};
+  for (const l of legs) l.scale = l.leg.qty > 0 ? qty * (l.q / want) / l.leg.qty : 0;
+  const notionals = Array.from({length: len}, (_, i) => legs.reduce((a, l) => a + l.scale * l.leg.notionals[i], 0));
+  const fee = legs[0].leg.fee ?? book.fee ?? 0;
+  const first = notionals[0] * (fee + entry.bps / 1e4), last = notionals.at(-1) * (fee + exit.bps / 1e4);
+  const path = [first];
+  for (let i = 1; i < len; i++)
+    path.push(path[i - 1] - legs.reduce((a, l) => a + (l.leg.funding?.perDay?.[i - 1] ?? 0) * l.scale * l.leg.notionals[i - 1], 0));
+  const funding = path.at(-1) - first;
+  path[len - 1] += last;
+  return {placed: true, qty, trade: first + last, funding, total: path.at(-1), path};
 }
