@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {bookSteps, classify, DAY, daily, dailyFunding, decide, fillableCoverage, FIT, fit, fitEndQuality, forwardCost, heldOut, impact, legCost, multiplier, phoenixPositions,
+import {bookSteps, classify, DAY, daily, dailyFunding, decide, fillableCoverage, FIT, fit, fitEndQuality, forwardCost, heldOut, impact, legCost, lotCoverage, multiplier, phoenixPositions,
   priceOrder, proposal, quality, replay, residual, roundLots, RULES, SOL_MINT, split, STEPS, strategies, TEST, THRESHOLDS, walkForward} from "../risk.js";
 
 const JUP_MINT = "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN";
@@ -351,6 +351,34 @@ test("combined order: exposure matched and risk remaining are separate numbers",
   // An existing short larger than the target over-hedges, and risk remaining rises again.
   const over = proposal(pair(), 1, RULES, {SOL: twoBook}, {...NO_POSITIONS, positions: {SOL: -32}}).rows[0];
   assert.ok(Math.abs(over.matched - 3200) < 1e-9); assert.ok(over.riskLeft > r.riskLeft);
+});
+
+test("lot rounding: risk remaining counts the share of the holding that rounding down leaves unhedged", () => {
+  const risk1 = 1000 * 0.05 * Math.sqrt(TEST);
+  // The wallet holds 1.6667 JUP. JUP trades in whole lots, so the order shorts 1 JUP: 60% of the holding.
+  const jup = () => {
+    const h = holding({kind: "direct", r2: 1, notional: 100});
+    h.direct.today.full = 1.6667; h.direct.replay.full = 1.6667;
+    return h;
+  };
+  const one = {JUP: rawBook(1e6, [], 1)};
+  assert.ok(Math.abs(lotCoverage(jup().direct.today) - 1 / 1.6667) < 1e-12);
+  assert.equal(lotCoverage(holding({kind: "direct", r2: 1}).direct.today), 1, "a leg without an unrounded size counts as fully sized");
+  const r = proposal([jup()], 1, RULES, one, NO_POSITIONS).rows[0];
+  assert.equal(r.target, 1); assert.equal(r.change, -1);
+  // The sum shows the unrounded holding size, not the already-rounded leg.
+  assert.ok(Math.abs(r.want - 1.6667) < 1e-12, "want " + r.want);
+  assert.ok(Math.abs(r.cover - 1 / 1.6667) < 1e-12, "cover " + r.cover);
+  assert.ok(Math.abs(r.riskLeft - risk1 * (1 - 1 / 1.6667)) < 1e-9, "riskLeft " + r.riskLeft);
+  assert.ok(Math.abs(r.targetRiskLeft - r.riskLeft) < 1e-12);
+  // Per-holding route numbers agree: the direct route leaves 40% of the risk, not 0.
+  const d = decide(jup(), 1, RULES, "today").options.direct;
+  assert.ok(Math.abs(d.left - risk1 * (1 - 1 / 1.6667)) < 1e-9, "decide left " + d.left);
+  assert.ok(Math.abs(d.removed - risk1 / 1.6667) < 1e-9);
+  assert.ok(Math.abs(d.coverage - 1 / 1.6667) < 1e-12);
+  // Without lot rounding nothing changes: a full-size direct short leaves no price risk.
+  const exact = proposal([holding({kind: "direct", r2: 1})], 1, RULES, BOOKS, NO_POSITIONS).rows[0];
+  assert.equal(exact.cover, 1); assert.ok(Math.abs(exact.riskLeft) < 1e-9);
 });
 
 test("Phoenix trader state: positions summed over subaccounts in contract units, open orders kept apart", () => {

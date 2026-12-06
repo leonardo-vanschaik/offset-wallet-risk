@@ -308,6 +308,12 @@ export function effectiveCoverage(h, kind) {
   return Math.min(1, leg.notional / (beta * value));
 }
 
+// Share of the holding that the leg's lot-rounded size covers at full coverage: qty over the
+// unrounded size (full). A leg without full (older snapshots) counts as fully sized.
+export function lotCoverage(leg) {
+  return leg?.full > 0 && leg.qty >= 0 ? Math.min(1, leg.qty / leg.full) : 1;
+}
+
 // Expected cost over the next TEST days from today's book and a daily funding rate.
 export function forwardCost(leg, c) {
   if (c <= 0) return {trade: 0, funding: 0, total: 0, fillable: true};
@@ -382,10 +388,12 @@ export function decide(h, c, rules = RULES, at = "today") {
       const most = fillableCoverage(leg, c);
       why.push(`the Phoenix ${leg.instrument} book cannot fill ${usd(leg.notional * c)}; ${most > 0 ? `it fills up to ${Math.round(most * 100)}% coverage` : "it cannot fill the smallest 5% step"}`);
     }
-    const left = residual(risk, kind, leg.r2 ?? 1, c), removed = risk - left;
+    // Lot rounding can make the placed short smaller than coverage c of the holding.
+    const coverage = lotCoverage(leg);
+    const left = residual(risk, kind, leg.r2 ?? 1, c * coverage), removed = risk - left;
     if (cost.fillable && cost.total > rules.maxCostShare * removed)
       why.push(`expected ${TEST}-day cost ${usd(cost.total)} is ${removed > 0 ? Math.round(cost.total / removed * 100) : "over 100"}% of the ${usd(removed)} risk it removes (limit ${Math.round(rules.maxCostShare * 100)}%)`);
-    options[kind] = {ok: why.length === 0, why, cost, risk, left, removed, score: removed - cost.total / rules.maxCostShare};
+    options[kind] = {ok: why.length === 0, why, cost, risk, left, removed, coverage, score: removed - cost.total / rules.maxCostShare};
   }
   const good = Object.entries(options).filter(([, o]) => o.ok).sort((a, b) => b[1].score - a[1].score);
   const name = kind => kind === "direct" ? "Direct" : (h.proxy?.[at]?.ref || "") + " proxy";
@@ -450,7 +458,7 @@ export function phoenixPositions(state, markets, owner) {
 const toLots = (x, lot) => Math.sign(x) * roundLots(Math.abs(x), lot);
 
 // Proposed change for today. Each holding's chosen hedge (decide at "today", coverage c) is summed into
-// one short per Phoenix market, rounded down to whole lots. The wallet's existing Phoenix position is
+// one short per Phoenix market from unrounded sizes, then rounded down to whole lots once. The wallet's existing Phoenix position is
 // subtracted, and the remaining change is priced once against that market's book.
 // - An existing short at or above the target gets no order (no buy-back is proposed).
 // - A target of 0 (no leg, or legs below one lot) gets no order: an existing position is never reduced.
@@ -474,7 +482,9 @@ export function proposal(holdings, c, rules = RULES, books = {}, phoenix = null)
     const leg = h[choice].today, beta = choice === "direct" ? 1 : leg.beta;
     const risk = usd * (h.stats?.today?.sigma ?? NaN) * Math.sqrt(TEST);
     if (!groups.has(leg.instrument)) groups.set(leg.instrument, {legs: [], rate: leg.dailyRate ?? 0});
-    groups.get(leg.instrument).legs.push({symbol: h.symbol, kind: choice, qty: c * leg.qty, full: leg.qty, beta, r2: choice === "direct" ? 1 : leg.r2, usd, exposure: beta * usd, risk});
+    // full is the unrounded size of the holding, so the share lost to lot rounding counts as risk left.
+    const full = leg.full > 0 ? leg.full : leg.qty;
+    groups.get(leg.instrument).legs.push({symbol: h.symbol, kind: choice, qty: c * full, full, beta, r2: choice === "direct" ? 1 : leg.r2, usd, exposure: beta * usd, risk});
   }
   if (known) for (const sym of Object.keys(phoenix.positions || {})) if (!groups.has(sym)) groups.set(sym, {legs: [], rate: 0});
   const rows = [...groups].map(([symbol, g]) => {
@@ -510,8 +520,10 @@ export function proposal(holdings, c, rules = RULES, books = {}, phoenix = null)
     const short = result == null ? null : Math.max(0, -result);
     const matched = unrelated || short == null ? null : short * mid;
     const riskLeft = unrelated || short == null ? null : riskAt(short);
+    // Share of the holdings that the lot-rounded target short covers.
+    const cover = unrelated || !(full > 0) ? null : target / full;
     return {symbol, legs: g.legs, lot, want, target, current, change, result, order, note, unrelated, exposure, mid,
-      matched, left: matched == null ? null : exposure - matched,
+      matched, left: matched == null ? null : exposure - matched, cover,
       riskBefore: unrelated ? null : g.legs.reduce((a, l) => a + l.risk, 0), riskLeft,
       targetMatched: unrelated ? null : target * mid, targetRiskLeft: unrelated ? null : riskAt(target),
       basisUnmeasured: g.legs.some(l => l.kind === "direct"),

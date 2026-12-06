@@ -1,4 +1,4 @@
-import {decide, fillableCoverage, heldOut, proposal, RULES, strategies, TEST} from "/risk.js";
+import {decide, fillableCoverage, heldOut, lotCoverage, proposal, RULES, strategies, TEST} from "/risk.js";
 const $ = id => document.getElementById(id);
 const money = n => {
   if (!Number.isFinite(n)) return "n/a";
@@ -9,6 +9,8 @@ const signed = n => (n > 0 ? "+" : "") + money(n);
 const qty = n => new Intl.NumberFormat("en-US", {maximumSignificantDigits: 6}).format(n);
 const paid = n => n >= 0 ? money(n) + " paid" : money(-n) + " received";
 const pct = n => Number.isFinite(n) ? Math.round(n * 100) + "%" : "n/a";
+// Lot rounding note, shown only when rounding down visibly shrinks the short.
+const rounded = (share, full) => full < 0.995 ? "covers " + pct(share) + " of the holding after lot rounding" : "";
 const day = t => new Date(t).toISOString().slice(0, 10);
 const node = (tag, text, cls) => { const n = document.createElement(tag); if (text != null) n.textContent = text; if (cls) n.className = cls; return n; };
 const CLASSES = {
@@ -160,7 +162,8 @@ function drawProposal(c, rules) {
     tr.append(...cells);
     const li = node("li"); li.append(node("b", r.symbol + ". "));
     const parts = [];
-    if (r.legs.length) parts.push("Sum of " + r.legs.map(l => l.symbol + " (" + (l.kind === "direct" ? "direct" : "proxy, beta " + l.beta.toFixed(2)) + ")").join(", ") + ": " + qty(r.want) + " " + r.symbol + ", rounded down to whole lots of " + r.lot + " gives a target short of " + qty(r.target) + ".");
+    if (r.legs.length) parts.push("Sum of " + r.legs.map(l => l.symbol + " (" + (l.kind === "direct" ? "direct" : "proxy, beta " + l.beta.toFixed(2)) + ")").join(", ") + ": " + qty(r.want) + " " + r.symbol + ", rounded down to whole lots of " + r.lot + " gives a target short of " + qty(r.target) +
+      (r.cover > 0 && r.target < r.want * 0.995 ? ", which covers " + pct(r.cover) + " of the " + (r.legs.length === 1 ? "holding" : "holdings") + " after lot rounding" : "") + ".");
     if (r.note) parts.push(r.note);
     if (o && o.fillable) parts.push((o.side === "sell" ? "Sell " : "Buy ") + qty(o.qty) + " at " + o.bps.toFixed(1) + " bps impact plus " + (o.fee * 100).toFixed(3) + "% taker fee: " + money(o.trade) + ". Funding over " + TEST + " days at today's rate: " + paid(o.funding ?? 0) + ".");
     else if (o && !o.noBook) parts.push("Today's book cannot fill " + qty(o.qty) + " " + r.symbol + ". The largest size it fills is " + qty(o.maxQty) + (o.maxTrade != null ? ", for " + money(o.maxTrade) + " in fee and impact." : "."));
@@ -216,10 +219,12 @@ function compare(h, c, rules) {
   };
   line("Hedge today", "None", k => {
     const l = legs[k].today; const extra = k === "proxy" ? " (beta " + l.beta.toFixed(2) + ", R² " + l.r2.toFixed(2) + ")" : l.unverified ? " (ratio unverified)" : "";
-    return "Short " + qty(l.qty * c) + " " + l.instrument + extra;
+    const cut = rounded(c * lotCoverage(l), lotCoverage(l));
+    return "Short " + qty(l.qty * c) + " " + l.instrument + extra + (cut ? ", " + cut : "");
   });
   line("Largest size today's book fills", "n/a", k => {
-    const most = fillableCoverage(legs[k].today, 1);
+    // Coverage of the holding: the fillable share of the leg times the share lot rounding keeps.
+    const most = fillableCoverage(legs[k].today, 1) * lotCoverage(legs[k].today);
     return most > 0 ? pct(most) + " coverage" : "None";
   });
   line("Held-out 14-day change", signed(none.end), k => held(k, r => signed(r.end)));
@@ -245,7 +250,8 @@ function render() {
     const h = report.holdings[Number(el.dataset.verdict)];
     const d = decide(h, c, rules, "today");
     const leg = (d.choice === "direct" || d.choice === "proxy") ? h[d.choice].today : null;
-    el.textContent = "Today: " + d.text + (leg ? " Netted into the " + leg.instrument + " order under Proposed change." : "");
+    const cut = leg ? rounded(c * lotCoverage(leg), lotCoverage(leg)) : "";
+    el.textContent = "Today: " + d.text + (cut ? " The short " + cut + "." : "") + (leg ? " Netted into the " + leg.instrument + " order under Proposed change." : "");
     el.className = "verdict " + (d.choice === "direct" || d.choice === "proxy" ? "go" : "stop");
   }
   for (const el of document.querySelectorAll("[data-compare]")) {

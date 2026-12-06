@@ -164,16 +164,17 @@ async function analyze(row, ctx) {
   h.walk = walkForward(p, ctx.refs, row.units).map(w => ({...w, fitEnd: ctx.end - (w.window + 1) * TEST * DAY, end: ctx.end - w.window * TEST * DAY}));
 
   if (c.kind === "direct" || c.kind === "stock") {
-    const m = c.market, qty = m.contracts, unverified = c.kind === "stock";
+    // qty is rounded down to whole lots. full keeps the unrounded size, so the share lost to rounding shows as risk left.
+    const m = c.market, qty = m.contracts, full = row.units / m.multiplier, unverified = c.kind === "stock";
     const todayMark = ctx.marks.get(m.symbol);
     const x = await hedgeInputs(m.symbol, ctx.end, qty, qty);
     const hedgePx = x.marks || spot.map(v => v * m.multiplier);
     if (!x.marks) h.flags.push({level: "warn", text: `Phoenix ${m.symbol} daily marks missing in the test window. Hedge leg uses CoinGecko spot, so basis is not measured.`});
     const r = replay(spot, hedgePx, row.units, qty);
     h.direct = {market: m,
-      replay: {instrument: m.symbol, unverified, beta: 1, r2: 1, qty, notional: r.notionals[0], notionals: r.notionals, path: r.hedge, fee: m.fee, book: x.replayBook,
+      replay: {instrument: m.symbol, unverified, beta: 1, r2: 1, qty, full, notional: r.notionals[0], notionals: r.notionals, path: r.hedge, fee: m.fee, book: x.replayBook,
         funding: x.funding, dailyRate: x.prior?.rate ?? 0, source: x.marks ? "Phoenix marks" : "CoinGecko spot"},
-      today: {instrument: m.symbol, unverified, beta: 1, r2: 1, qty, notional: qty * (todayMark || price * m.multiplier), fee: m.fee, book: x.todayBook,
+      today: {instrument: m.symbol, unverified, beta: 1, r2: 1, qty, full, notional: qty * (todayMark || price * m.multiplier), fee: m.fee, book: x.todayBook,
         dailyRate: x.recent?.rate ?? 0, annual: x.recent?.annual ?? null, fundingHours: x.recent?.hours ?? 0}};
     fundingFlags(h, m.symbol, x);
     if (qty > m.maxContracts) h.flags.push({level: "warn", text: `Size exceeds the first Phoenix leverage tier (${m.maxContracts} ${m.symbol}).`});
@@ -188,17 +189,19 @@ async function analyze(row, ctx) {
   if (fr && ft && !(c.kind === "direct" && REFS.some(r => REF_COINS[r] === coin))) {
     const mr = ctx.refMarkets[fr.ref], mt = ctx.refMarkets[ft.ref];
     const refSpot = ctx.refs[fr.ref].slice(-TEST - 1);
-    const qtyReplay = roundLots(row.units * spot[0] * fr.beta / refSpot[0], mr.lot);
+    const fullReplay = row.units * spot[0] * fr.beta / refSpot[0];
+    const qtyReplay = roundLots(fullReplay, mr.lot);
     const todayRefPx = ctx.marks.get(ft.ref) || ctx.refLast[ft.ref];
-    const qtyToday = roundLots(row.units * price * ft.beta / todayRefPx, mt.lot);
+    const fullToday = row.units * price * ft.beta / todayRefPx;
+    const qtyToday = roundLots(fullToday, mt.lot);
     const [xr, xt] = await Promise.all([hedgeInputs(fr.ref, ctx.end, qtyReplay, qtyToday), ft.ref === fr.ref ? null : hedgeInputs(ft.ref, ctx.end, qtyReplay, qtyToday)]);
     const xToday = xt || xr;
     const hedgePx = xr.marks || refSpot;
     const r = replay(spot, hedgePx, row.units, Math.max(0, qtyReplay));
     h.proxy = {
-      replay: {instrument: fr.ref, ref: fr.ref, beta: fr.beta, r2: fr.r2, qty: qtyReplay, notional: r.notionals[0], notionals: r.notionals, path: r.hedge,
+      replay: {instrument: fr.ref, ref: fr.ref, beta: fr.beta, r2: fr.r2, qty: qtyReplay, full: fullReplay, notional: r.notionals[0], notionals: r.notionals, path: r.hedge,
         fee: mr.fee, book: xr.replayBook, funding: xr.funding, dailyRate: xr.prior?.rate ?? 0, source: xr.marks ? "Phoenix marks" : "CoinGecko spot"},
-      today: {instrument: ft.ref, ref: ft.ref, beta: ft.beta, r2: ft.r2, qty: qtyToday, notional: qtyToday * todayRefPx, fee: mt.fee, book: xToday.todayBook,
+      today: {instrument: ft.ref, ref: ft.ref, beta: ft.beta, r2: ft.r2, qty: qtyToday, full: fullToday, notional: qtyToday * todayRefPx, fee: mt.fee, book: xToday.todayBook,
         dailyRate: xToday.recent?.rate ?? 0, annual: xToday.recent?.annual ?? null, fundingHours: xToday.recent?.hours ?? 0}
     };
     if (qtyReplay <= 0 || qtyToday <= 0) {
