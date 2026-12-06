@@ -9,6 +9,7 @@
   "scripts": {
     "start": "node --env-file-if-exists=.env server.js",
     "test": "node --test",
-    "snapshot": "node --env-file-if-exists=.env snapshot.js"
+    "snapshot": "node --env-file-if-exists=.env snapshot.js",
+    "evaluate": "node --env-file-if-exists=.env evaluate.js"
   }
 }
