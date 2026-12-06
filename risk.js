@@ -41,7 +41,13 @@ export const RULES = {
   maxStale: 0.25,       // share of unchanged daily prices: cannot assess above this
   warnStale: 0.10,
   jump: 0.5,            // single daily move flagged as noisy
-  warnReserve: 50_000   // onchain pool reserve in USD
+  warnReserve: 50_000,  // onchain pool reserve in USD
+  // Set 6 Dec 2026 after QA cycle 2 (not fitted): a proposed order below this notional in USD is listed
+  // as too small to trade instead of proposed. Phoenix states no minimum order value beyond one lot.
+  minOrderUsd: 1,
+  // Set 6 Dec 2026 after QA cycle 2 (a display label only): a chosen hedge that removes less than this
+  // share of the holding's one-sigma risk is labeled partial.
+  partialBelow: 0.5
 };
 delete RULES.frozenOn;
 
@@ -128,6 +134,17 @@ export function fitEndQuality(prices, volumes, fitEndIx, rules = RULES) {
   return quality(prices.slice(0, fitEndIx + 1), volumes.slice(0, Math.max(0, fitEndIx + 1 + offset)), NaN, rules);
 }
 const usd = n => (n < 0 ? "-$" : "$") + Math.abs(n).toLocaleString("en-US", Math.abs(n) < 100 ? {minimumFractionDigits: 2, maximumFractionDigits: 2} : {maximumFractionDigits: 0});
+// Why a proxy route cannot be sized. leg: {ref, beta, full (unrounded size in ref units), qty (lot-rounded),
+// lot, price (ref price)}. when: "today" or "fit-window". Returns a sentence, or null if the size is usable.
+export function proxyProblem(leg, when) {
+  if (!(leg.beta > 0))
+    return `No proxy hedge: the ${when} fit with ${leg.ref} has beta ${Number(leg.beta).toFixed(2)}, so a ${leg.ref} short would not offset this holding.`;
+  if (!(leg.qty > 0)) {
+    const size = Number(Number(leg.full).toPrecision(2));
+    return `No proxy hedge: with beta ${leg.beta.toFixed(2)} to ${leg.ref}, the ${when} proxy size is ${size} ${leg.ref} (about ${usd(leg.full * leg.price)}), below one Phoenix ${leg.ref} lot (${leg.lot} ${leg.ref}).`;
+  }
+  return null;
+}
 const costPhrase = n => n >= 0 ? `for about ${usd(n)}` : `while earning about ${usd(-n)} after fees`;
 
 // Contract multiplier from the Phoenix symbol and description. kBONK tracks 1000 BONK.
@@ -404,7 +421,7 @@ export function decide(h, c, rules = RULES, at = "today") {
     const [kind, o] = good[0];
     return {choice: kind, options, text: `${name(kind)} hedge removes about ${usd(o.removed)} of ${usd(risk)} one-sigma ${TEST}-day risk ${costPhrase(o.cost.total)}.${others(kind)}`};
   }
-  if (!Object.keys(options).length) return {choice: null, options, text: h.reason || "No hedge route."};
+  if (!Object.keys(options).length) return {choice: null, options, text: h.proxyRejected || h.reason || "No hedge route."};
   return {choice: "none", options, text: `No hedge is attractive.${others(null)}`};
 }
 
@@ -473,18 +490,20 @@ const toLots = (x, lot) => Math.sign(x) * roundLots(Math.abs(x), lot);
 export function proposal(holdings, c, rules = RULES, books = {}, phoenix = null) {
   const known = phoenix?.ok === true;
   const groups = new Map();
-  let uncovered = 0;
+  // Holdings no order covers today, each with a short reason.
+  const unhedged = [];
+  const skip = (h, usd, why) => { if (Number.isFinite(usd) && usd > 0) unhedged.push({symbol: holdingName(h), index: holdings.indexOf(h), usd, why}); };
   for (const h of holdings) {
-    if (!h.path) { if (h.kind !== "cash" && Number.isFinite(h.usd)) uncovered += h.usd; continue; }
+    if (!h.path) { if (h.kind !== "cash") skip(h, h.usd, h.reason?.startsWith("Not analyzed") ? "not analyzed" : "cannot be assessed"); continue; }
     const choice = decide(h, c, rules, "today").choice;
     const usd = h.stats?.today?.usd || 0;
-    if (choice !== "direct" && choice !== "proxy") { uncovered += usd; continue; }
+    if (choice !== "direct" && choice !== "proxy") { skip(h, usd, c > 0 ? "no attractive hedge" : "coverage is 0%"); continue; }
     const leg = h[choice].today, beta = choice === "direct" ? 1 : leg.beta;
     const risk = usd * (h.stats?.today?.sigma ?? NaN) * Math.sqrt(TEST);
     if (!groups.has(leg.instrument)) groups.set(leg.instrument, {legs: [], rate: leg.dailyRate ?? 0});
     // full is the unrounded size of the holding, so the share lost to lot rounding counts as risk left.
     const full = leg.full > 0 ? leg.full : leg.qty;
-    groups.get(leg.instrument).legs.push({symbol: h.symbol, kind: choice, qty: c * full, full, beta, r2: choice === "direct" ? 1 : leg.r2, usd, exposure: beta * usd, risk});
+    groups.get(leg.instrument).legs.push({symbol: holdingName(h), index: holdings.indexOf(h), kind: choice, qty: c * full, full, beta, r2: choice === "direct" ? 1 : leg.r2, usd, exposure: beta * usd, risk});
   }
   if (known) for (const sym of Object.keys(phoenix.positions || {})) if (!groups.has(sym)) groups.set(sym, {legs: [], rate: 0});
   const rows = [...groups].map(([symbol, g]) => {
@@ -501,15 +520,28 @@ export function proposal(holdings, c, rules = RULES, books = {}, phoenix = null)
     else { change = toLots(-target - current, lot); result = -target; }
     if (!unrelated && want > 0 && !(lot > 0)) note = `No Phoenix ${symbol} book. No order can be priced.`;
     else if (!unrelated && want > 0 && target === 0) note = `Combined size is below one Phoenix lot (${lot} ${symbol}).`;
+    const mid = book?.bids?.length && book?.asks?.length ? (book.bids[0][0] + book.asks[0][0]) / 2 : NaN;
+    // An order worth less than rules.minOrderUsd is not proposed. With an unread position the gross target is tested.
+    const size = change != null ? Math.abs(change) : target;
+    const tooSmall = !unrelated && size > 0 && Number.isFinite(mid) && size * mid < rules.minOrderUsd;
+    if (tooSmall) {
+      note = `Too small to trade: ${size} ${symbol} is about ${usd(size * mid)}, below the ${usd(rules.minOrderUsd)} minimum order value used here. No order proposed.`;
+      if (known) { change = 0; result = current; }
+    }
     let order = null;
     if (change != null && change !== 0) {
       const o = priceOrder(book, change < 0 ? "sell" : "buy", Math.abs(change));
+      // Closing the same size later, estimated on today's book, so the cost is open and close like the per-holding rows.
+      const back = priceOrder(book, change < 0 ? "buy" : "sell", Math.abs(change));
       // Funding over TEST days on the change: a short earns a positive rate, a long pays it.
       const funding = o.mid ? g.rate * TEST * change * o.mid : null;
       const max = !o.fillable && o.maxQty > 0 ? priceOrder(book, o.side, o.maxQty) : null;
-      order = {...o, funding, total: o.fillable ? o.trade + funding : null, maxTrade: max?.trade ?? null};
+      const both = o.fillable && back.fillable;
+      order = {...o, close: back.trade, closeFillable: back.fillable, funding, total: both ? o.trade + back.trade + funding : null, maxTrade: max?.trade ?? null};
     }
-    const mid = book?.bids?.length && book?.asks?.length ? (book.bids[0][0] + book.asks[0][0]) / 2 : NaN;
+    // Each holding's share of this market's order, pro rata to its unrounded size.
+    for (const l of g.legs) { l.share = want > 0 ? l.qty / want : 0; l.cost = order?.total != null ? l.share * order.total : null; }
+    if (tooSmall) for (const l of g.legs) unhedged.push({symbol: l.symbol, index: l.index, usd: l.usd, why: "order too small to trade"});
     const exposure = g.legs.reduce((a, l) => a + l.exposure, 0);
     const full = g.legs.reduce((a, l) => a + l.full, 0);
     // Risk left if the market holds a short of `short` contract units, shared pro rata over the legs.
@@ -522,14 +554,69 @@ export function proposal(holdings, c, rules = RULES, books = {}, phoenix = null)
     const riskLeft = unrelated || short == null ? null : riskAt(short);
     // Share of the holdings that the lot-rounded target short covers.
     const cover = unrelated || !(full > 0) ? null : target / full;
-    return {symbol, legs: g.legs, lot, want, target, current, change, result, order, note, unrelated, exposure, mid,
+    return {symbol, legs: g.legs, lot, want, target, current, change, result, order, note, unrelated, tooSmall, exposure, mid,
       matched, left: matched == null ? null : exposure - matched, cover,
       riskBefore: unrelated ? null : g.legs.reduce((a, l) => a + l.risk, 0), riskLeft,
       targetMatched: unrelated ? null : target * mid, targetRiskLeft: unrelated ? null : riskAt(target),
       basisUnmeasured: g.legs.some(l => l.kind === "direct"),
       open: known ? phoenix.orders?.[symbol] || null : null};
   });
-  return {known, status: phoenix?.status ?? null, error: known ? null : phoenix?.error || "Phoenix positions were not read.", rows, uncovered};
+  // Total for the combined order across markets. With any order the book cannot fill there is no grand total.
+  const live = rows.filter(r => r.order), sum = f => live.reduce((a, r) => a + (f(r) ?? 0), 0);
+  const fillableRows = live.filter(r => r.order.total != null);
+  const hedgedRows = rows.filter(r => !r.unrelated && !r.tooSmall);
+  const fillable = fillableRows.length === live.length;
+  const totals = {orders: live.length, fillable, unfillable: live.filter(r => r.order.total == null).map(r => r.symbol),
+    open: sum(r => r.order.trade), close: sum(r => r.order.close), trade: sum(r => (r.order.trade ?? 0) + (r.order.close ?? 0)), funding: sum(r => r.order.funding),
+    total: fillable ? sum(r => r.order.total) : null, fillableTotal: fillableRows.reduce((a, r) => a + r.order.total, 0),
+    riskBefore: hedgedRows.reduce((a, r) => a + r.riskBefore, 0),
+    riskLeft: hedgedRows.every(r => r.riskLeft != null) ? hedgedRows.reduce((a, r) => a + r.riskLeft, 0) : null,
+    tooSmall: rows.filter(r => r.tooSmall).length};
+  return {known, status: phoenix?.status ?? null, error: known ? null : phoenix?.error || "Phoenix positions were not read.", rows, totals, unhedged,
+    uncovered: unhedged.reduce((a, u) => a + u.usd, 0)};
+}
+
+// The hedge chosen for a holding today, for its badge. differs: the holding has a direct market but the
+// rule chose the proxy. partial: the hedge removes less than rules.partialBelow of its one-sigma risk.
+export function routeOf(h, d, rules = RULES) {
+  if (d?.choice !== "direct" && d?.choice !== "proxy") return {route: "none", label: "No hedge", differs: false, share: 0, partial: false};
+  const o = d.options[d.choice], share = o.risk > 0 ? o.removed / o.risk : 0;
+  const label = d.choice === "direct" ? "Hedged directly" : `Hedged via ${h.proxy?.today?.ref || "SOL"} proxy`;
+  return {route: d.choice, label, differs: d.choice === "proxy" && (h.kind === "direct" || h.kind === "stock"), share, partial: share < rules.partialBelow};
+}
+
+// Display name: an empty or "?" symbol becomes "Unknown token (mint)", a flagged imitation says so.
+export function holdingName(h) {
+  const m = String(h.mint || "");
+  const symbol = String(h.symbol ?? "").trim();
+  if (!symbol || symbol === "?") return "Unknown token" + (m ? ` (${m.slice(0, 4)}...${m.slice(-4)})` : "");
+  if ((h.flags || []).some(f => /imitation/i.test(f.text))) return symbol + " (possible fake)";
+  return symbol;
+}
+
+// Plain counts for the wallet header and the total value at today's prices (finite values only).
+export function holdingCounts(r) {
+  const hs = r.holdings || [];
+  const notChecked = hs.filter(h => h.reason?.startsWith("Not analyzed")).length;
+  const noPrice = hs.filter(h => !h.coin && !h.reason?.startsWith("Not analyzed")).length;
+  return {inWallet: r.count ?? hs.length, notReturned: Math.max(0, (r.count ?? 0) - (r.returned ?? hs.length)),
+    checked: hs.length - notChecked - noPrice, noPrice, notChecked, unpriced: hs.filter(h => !Number.isFinite(h.usd)).length,
+    total: hs.reduce((a, h) => a + (Number.isFinite(h.usd) ? h.usd : 0), 0), maxAnalyzed: r.maxAnalyzed ?? 12};
+}
+
+// Coverage (0 to 100 in steps of 5) and cost limit (1 to 100) from a query string. Bad values give null.
+export function readSettings(search) {
+  const q = new URLSearchParams(search || "");
+  const int = (k, ok) => { const v = q.get(k); const n = v === null || v === "" ? NaN : Number(v); return Number.isInteger(n) && ok(n) ? n : null; };
+  return {coverage: int("coverage", n => n >= 0 && n <= 100 && n % 5 === 0), limit: int("limit", n => n >= 1 && n <= 100)};
+}
+// Query string for a shared link. The cost limit is left out at its default.
+export function settingsSearch({wallet, coverage, limit}) {
+  const q = new URLSearchParams();
+  if (wallet) q.set("wallet", wallet);
+  q.set("coverage", String(coverage));
+  if (limit !== Math.round(THRESHOLDS.maxCostShare * 100)) q.set("limit", String(limit));
+  return "?" + q.toString();
 }
 
 // Combine holdings into wallet strategies over the held-out window at coverage c. Legs that hedge on the

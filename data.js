@@ -1,5 +1,5 @@
 import {readFile} from "node:fs/promises";
-import {split, bookSteps, classify, roundLots, RULES, STABLE, DAY, dailyFunding, daily, FIT, fit, HISTORY, phoenixPositions, pickProxy, quality, REF_COINS, REFS,
+import {split, bookSteps, classify, proxyProblem, roundLots, RULES, STABLE, DAY, dailyFunding, daily, FIT, fit, HISTORY, phoenixPositions, pickProxy, quality, REF_COINS, REFS,
   replay, SOL_MINT, TEST, walkForward, WSOL_MINT} from "./risk.js";
 
 // Illustrative quantities only. Every row is identified by mint, like a wallet row.
@@ -204,11 +204,11 @@ async function analyze(row, ctx) {
       today: {instrument: ft.ref, ref: ft.ref, beta: ft.beta, r2: ft.r2, qty: qtyToday, full: fullToday, notional: qtyToday * todayRefPx, fee: mt.fee, book: xToday.todayBook,
         dailyRate: xToday.recent?.rate ?? 0, annual: xToday.recent?.annual ?? null, fundingHours: xToday.recent?.hours ?? 0}
     };
-    if (qtyReplay <= 0 || qtyToday <= 0) {
-      const ref = qtyToday <= 0 ? ft.ref : fr.ref;
-      h.flags.push({level: "warn", text: `Too small to hedge with a proxy: below one Phoenix ${ref} lot (${(qtyToday <= 0 ? mt : mr).lot} ${ref}).`});
-      h.proxy = null;
-    }
+    // A proxy that cannot be sized is not a data warning: its own reason shows in the route comparison,
+    // and in the verdict only when no other route is chosen.
+    const problem = proxyProblem({ref: ft.ref, beta: ft.beta, full: fullToday, qty: qtyToday, lot: mt.lot, price: todayRefPx}, "today")
+      || proxyProblem({ref: fr.ref, beta: fr.beta, full: fullReplay, qty: qtyReplay, lot: mr.lot, price: refSpot[0]}, "fit-window");
+    if (problem) { h.proxyRejected = problem; h.proxy = null; }
     else if (!xr.marks) h.flags.push({level: "warn", text: `Phoenix ${fr.ref} daily marks missing in the test window. Proxy leg uses CoinGecko spot.`});
   }
   return h;
@@ -259,7 +259,7 @@ async function loadReport(owner) {
   }
   return {source: owner ? "wallet" : "example", readAt: new Date().toISOString(), end,
     fit: {start: end - (TEST + FIT) * DAY, end: end - TEST * DAY}, test: {start: end - TEST * DAY, end}, today: {start: end - FIT * DAY, end},
-    count, returned: rows.length, totalUsd, analyzed: analyzed.length, event, holdings, books, phoenix};
+    count, returned: rows.length, totalUsd, analyzed: analyzed.length, maxAnalyzed: MAX_ANALYZED, event, holdings, books, phoenix};
 }
 export async function report(owner) {
   try {

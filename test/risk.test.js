@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {bookSteps, classify, DAY, daily, dailyFunding, decide, fillableCoverage, FIT, fit, fitEndQuality, forwardCost, heldOut, impact, legCost, lotCoverage, multiplier, phoenixPositions,
-  priceOrder, proposal, quality, replay, residual, roundLots, RULES, SOL_MINT, split, STEPS, strategies, TEST, THRESHOLDS, walkForward} from "../risk.js";
+import {bookSteps, classify, DAY, daily, dailyFunding, decide, fillableCoverage, FIT, fit, fitEndQuality, forwardCost, heldOut, holdingCounts, holdingName, impact, legCost, lotCoverage, multiplier, phoenixPositions,
+  priceOrder, proposal, proxyProblem, quality, readSettings, replay, residual, roundLots, routeOf, RULES, settingsSearch, SOL_MINT, split, STEPS, strategies, TEST, THRESHOLDS, walkForward} from "../risk.js";
 
 const JUP_MINT = "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN";
 const market = (symbol, coin, extra = {}) => ({symbol, marketStatus: "active", baseLotsDecimals: 2, takerFee: 0.00035,
@@ -379,6 +379,124 @@ test("lot rounding: risk remaining counts the share of the holding that rounding
   // Without lot rounding nothing changes: a full-size direct short leaves no price risk.
   const exact = proposal([holding({kind: "direct", r2: 1})], 1, RULES, BOOKS, NO_POSITIONS).rows[0];
   assert.equal(exact.cover, 1); assert.ok(Math.abs(exact.riskLeft) < 1e-9);
+});
+
+test("combined order total: trade to open and close plus funding, summed over markets, with fillable status", () => {
+  // SOL: two proxy legs, 16 contracts. JUP: one direct leg, 10 contracts. Both books fill on the first level (10 bps).
+  const hs = [...pair(), {...holding({kind: "direct", r2: 1}), symbol: "J"}];
+  const books = {SOL: rawBook(1e6), JUP: rawBook(1e6)};
+  const p = proposal(hs, 1, RULES, books, NO_POSITIONS);
+  const sol = p.rows.find(r => r.symbol === "SOL"), jup = p.rows.find(r => r.symbol === "JUP");
+  const leg = n => n * 100 * (0.00035 + 0.001);
+  // The order cost now includes closing the same size later on today's book, like the per-holding rows.
+  assert.ok(Math.abs(sol.order.trade - leg(16)) < 1e-9, "open " + sol.order.trade);
+  assert.ok(Math.abs(sol.order.close - leg(16)) < 1e-9, "close " + sol.order.close);
+  assert.ok(Math.abs(sol.order.total - 2 * leg(16)) < 1e-9, "zero funding, so total is the round trip");
+  assert.equal(p.totals.orders, 2); assert.equal(p.totals.fillable, true);
+  assert.ok(Math.abs(p.totals.trade - 2 * leg(26)) < 1e-9, "trade " + p.totals.trade);
+  assert.ok(Math.abs(p.totals.total - 2 * leg(26)) < 1e-9);
+  assert.ok(Math.abs(p.totals.riskBefore - sol.riskBefore - jup.riskBefore) < 1e-9);
+  assert.ok(Math.abs(p.totals.riskLeft - sol.riskLeft - jup.riskLeft) < 1e-9);
+  // Each holding's share of its market's order adds up to the order total.
+  assert.ok(Math.abs(sol.legs[0].cost + sol.legs[1].cost - sol.order.total) < 1e-9);
+  assert.ok(Math.abs(sol.legs[0].share - 0.5) < 1e-12);
+  // Funding is part of the total: a short earns a positive rate.
+  const paid = proposal([holding({rate: 0.001})], 1, RULES, {SOL: rawBook(1e6)}, NO_POSITIONS);
+  assert.ok(Math.abs(paid.totals.funding - (-0.001 * TEST * 10 * 100)) < 1e-9, "funding " + paid.totals.funding);
+  assert.ok(Math.abs(paid.totals.total - (paid.totals.trade + paid.totals.funding)) < 1e-9);
+  // One order the book cannot fill: no grand total, the fillable part is kept apart and the market is named.
+  const thin = proposal(hs, 1, RULES, {SOL: rawBook(10), JUP: rawBook(1e6)}, NO_POSITIONS);
+  assert.equal(thin.totals.fillable, false); assert.equal(thin.totals.total, null);
+  assert.deepEqual(thin.totals.unfillable, ["SOL"]);
+  assert.ok(Math.abs(thin.totals.fillableTotal - 2 * leg(10)) < 1e-9);
+  // The close side counts too: an order whose close the asks cannot fill has no total.
+  const oneSided = {bids: [[99.9, 1e6]], asks: [[100.1, 1]], fee: 0.00035, lot: 0.01};
+  const half = proposal([holding({notional: 800})], 1, RULES, {SOL: oneSided}, NO_POSITIONS).rows[0];
+  assert.equal(half.order.fillable, true); assert.equal(half.order.closeFillable, false); assert.equal(half.order.total, null);
+});
+
+test("combined order: orders below the minimum value are listed as too small to trade, not proposed", () => {
+  assert.equal(RULES.minOrderUsd, 1);
+  // 0.005 contracts at mid 100 is $0.50 of notional.
+  const tiny = holding({notional: 0.5});
+  const p = proposal([tiny], 1, RULES, {SOL: rawBook(1e6, [], 0.001)}, NO_POSITIONS);
+  const r = p.rows[0];
+  assert.equal(r.tooSmall, true); assert.equal(r.order, null); assert.equal(r.change, 0); assert.equal(r.result, 0);
+  assert.match(r.note, /too small to trade/i); assert.match(r.note, /\$0\.50/);
+  assert.equal(p.totals.orders, 0); assert.equal(p.totals.tooSmall, 1);
+  assert.ok(p.unhedged.some(u => u.why === "order too small to trade"), "its holding is listed as not covered");
+  // At $1 or more the order is proposed.
+  assert.equal(proposal([holding({notional: 1})], 1, RULES, {SOL: rawBook(1e6, [], 0.001)}, NO_POSITIONS).rows[0].tooSmall, false);
+});
+
+test("combined order: holdings left unhedged today are named with a reason", () => {
+  const weak = {...holding({r2: 0.1}), symbol: "W"};
+  const none = {symbol: "N", kind: "none", usd: 30, reason: "CoinGecko has no coin ID for this mint."};
+  const skip = {symbol: "S", kind: "none", usd: 20, reason: "Not analyzed. Only the 12 largest priced holdings are scanned."};
+  const cash = {symbol: "USDC", kind: "cash", usd: 500};
+  const p = proposal([holding(), weak, none, skip, cash], 1, RULES, BOOKS, NO_POSITIONS);
+  assert.deepEqual(p.unhedged.map(u => [u.symbol, u.why]), [["W", "no attractive hedge"], ["N", "cannot be assessed"], ["S", "not analyzed"]]);
+  assert.equal(p.uncovered, 1050);
+  assert.equal(proposal([holding()], 0, RULES, BOOKS, NO_POSITIONS).unhedged[0].why, "coverage is 0%");
+});
+
+test("proxy rejection: each reason states the actual cause and size", () => {
+  // Negative or zero beta: a short would not offset the holding, whatever the size.
+  assert.match(proxyProblem({ref: "SOL", beta: -0.4, full: -0.05, qty: 0, lot: 0.01, price: 140}, "today"), /beta -0\.40/);
+  assert.doesNotMatch(proxyProblem({ref: "SOL", beta: -0.4, full: -0.05, qty: 0, lot: 0.01, price: 140}, "today"), /lot/);
+  // Positive beta but below one lot: the message gives the size in SOL and dollars.
+  const small = proxyProblem({ref: "SOL", beta: 0.05, full: 0.0042, qty: 0, lot: 0.01, price: 140}, "today");
+  assert.match(small, /0\.0042 SOL/); assert.match(small, /\$0\.59/); assert.match(small, /0\.01 SOL/); assert.match(small, /beta 0\.05/);
+  assert.match(proxyProblem({ref: "BTC", beta: 1, full: 0.00004, qty: 0, lot: 0.0001, price: 90000}, "fit-window"), /fit-window/);
+  assert.equal(proxyProblem({ref: "SOL", beta: 1.1, full: 0.1, qty: 0.1, lot: 0.01, price: 140}, "today"), null);
+  // With no route at all, the verdict gives that reason instead of repeating the route class.
+  const h = {...holding(), proxy: null, proxyRejected: small, reason: "No Phoenix market for this asset. Only a SOL or BTC proxy can be modeled."};
+  const d = decide(h, 1);
+  assert.equal(d.choice, null); assert.match(d.text, /0\.0042 SOL/);
+  // A holding hedged directly does not mention the rejected proxy in its verdict.
+  const direct = {...holding({kind: "direct", r2: 1}), proxyRejected: small};
+  assert.doesNotMatch(decide(direct, 1).text, /lot/);
+});
+
+test("chosen route: a holding with a direct market hedged by proxy says so, and a weak hedge is partial", () => {
+  const both = holding({kind: "direct", r2: 1, fillSteps: 10});   // the direct book fills only half
+  const proxyLeg = holding().proxy;
+  both.proxy = proxyLeg;
+  const d = decide(both, 1);
+  assert.equal(d.choice, "proxy");
+  const r = routeOf(both, d);
+  assert.equal(r.route, "proxy"); assert.equal(r.differs, true); assert.match(r.label, /SOL proxy/);
+  assert.ok(Math.abs(r.share - d.options.proxy.removed / d.options.proxy.risk) < 1e-12);
+  assert.equal(r.partial, r.share < RULES.partialBelow);
+  // R squared 0.2 at full coverage removes 1 - sqrt(0.8) = 11% of the risk: partial.
+  const weak = routeOf(holding({r2: 0.2}), {choice: "proxy", options: {proxy: {risk: 100, removed: 11}}});
+  assert.equal(weak.partial, true);
+  const direct = routeOf(holding({kind: "direct", r2: 1}), decide(holding({kind: "direct", r2: 1}), 1));
+  assert.equal(direct.route, "direct"); assert.equal(direct.differs, false); assert.equal(direct.partial, false);
+  assert.equal(routeOf(holding({r2: 0.1}), decide(holding({r2: 0.1}), 1)).route, "none");
+});
+
+test("wallet scope: plain counts and total value at today's prices", () => {
+  const r = {count: 7, returned: 6, maxAnalyzed: 12, holdings: [
+    {symbol: "SOL", coin: "solana", usd: 100, path: {}}, {symbol: "A", coin: "a", usd: 50.5},
+    {symbol: "?", coin: null, usd: NaN}, {symbol: "B", coin: null, usd: 3},
+    {symbol: "C", coin: "c", usd: 2, reason: "Not analyzed. Only the 12 largest priced holdings are scanned."},
+    {symbol: "USDC", coin: "usd-coin", usd: 10, kind: "cash"}]};
+  const c = holdingCounts(r);
+  assert.deepEqual({...c, total: Math.round(c.total * 10) / 10}, {inWallet: 7, notReturned: 1, checked: 3, noPrice: 2, notChecked: 1, unpriced: 1, total: 165.5, maxAnalyzed: 12});
+  assert.equal(holdingName({symbol: "?", mint: "AbCdEfGh12345678"}), "Unknown token (AbCd...5678)");
+  assert.equal(holdingName({symbol: "", mint: "AbCdEfGh12345678"}), "Unknown token (AbCd...5678)");
+  assert.equal(holdingName({symbol: "USDC", flags: [{level: "block", text: "Possible imitation token. It uses the USDC symbol"}]}), "USDC (possible fake)");
+  assert.equal(holdingName({symbol: "JUP"}), "JUP");
+});
+
+test("settings in the URL: coverage and cost limit round-trip, bad values fall back", () => {
+  assert.deepEqual(readSettings("?wallet=W&coverage=80&limit=30"), {coverage: 80, limit: 30});
+  assert.deepEqual(readSettings("?coverage=83&limit=0"), {coverage: null, limit: null});
+  assert.deepEqual(readSettings("?coverage=abc"), {coverage: null, limit: null});
+  assert.deepEqual(readSettings(""), {coverage: null, limit: null});
+  assert.equal(settingsSearch({wallet: "W", coverage: 80, limit: 25}), "?wallet=W&coverage=80");
+  assert.equal(settingsSearch({wallet: "", coverage: 100, limit: 30}), "?coverage=100&limit=30");
 });
 
 test("Phoenix trader state: positions summed over subaccounts in contract units, open orders kept apart", () => {
