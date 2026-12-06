@@ -120,6 +120,13 @@ export function quality(prices, volumes, reserve, rules = RULES) {
   if (Number.isFinite(reserve) && reserve < rules.warnReserve) flags.push({level: "warn", text: `Onchain pool reserve ${usd(reserve)}. Selling the token itself may cost more than any hedge.`});
   return flags;
 }
+// The same quality gate as the app, applied to one walk-forward window with only the data known at its
+// fit end: prices[0..fitEndIx] and the volumes up to that date. volumes ends on the same date as prices
+// and may be longer or shorter; it is aligned from the end.
+export function fitEndQuality(prices, volumes, fitEndIx, rules = RULES) {
+  const offset = volumes.length - prices.length;
+  return quality(prices.slice(0, fitEndIx + 1), volumes.slice(0, Math.max(0, fitEndIx + 1 + offset)), NaN, rules);
+}
 const usd = n => (n < 0 ? "-$" : "$") + Math.abs(n).toLocaleString("en-US", Math.abs(n) < 100 ? {minimumFractionDigits: 2, maximumFractionDigits: 2} : {maximumFractionDigits: 0});
 const costPhrase = n => n >= 0 ? `for about ${usd(n)}` : `while earning about ${usd(-n)} after fees`;
 

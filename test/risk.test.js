@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {bookSteps, classify, DAY, daily, dailyFunding, decide, fillableCoverage, FIT, fit, forwardCost, heldOut, impact, legCost, multiplier, phoenixPositions,
+import {bookSteps, classify, DAY, daily, dailyFunding, decide, fillableCoverage, FIT, fit, fitEndQuality, forwardCost, heldOut, impact, legCost, multiplier, phoenixPositions,
   priceOrder, proposal, quality, replay, residual, roundLots, RULES, SOL_MINT, split, STEPS, strategies, TEST, THRESHOLDS, walkForward} from "../risk.js";
 
 const JUP_MINT = "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN";
@@ -129,6 +129,21 @@ test("missing data: gaps, short history, stale and thin prices block assessment"
   assert.equal(quality(Array(75).fill(1), vols, NaN)[0].level, "block");
   assert.ok(quality(asset.slice(-75), Array(75).fill(1000), NaN).some(f => f.level === "block" && /volume/.test(f.text)));
   assert.ok(quality(asset.slice(-75), vols, 1000).some(f => f.level === "warn" && /reserve/.test(f.text)));
+});
+
+test("evaluation gate: the data quality check for a window uses only prices and volumes known at its fit end", () => {
+  const n = asset.length, vols = Array(n).fill(1e6);
+  const w = walkForward(asset, {SOL: ref}, 1)[0];
+  assert.equal(fitEndQuality(asset, vols, w.fitEndIx).length, 0);
+  // Make every test-window price flat and every test-window volume tiny. Data after the fit end must not matter.
+  const flat = asset.map((p, i) => i > w.fitEndIx ? asset[w.fitEndIx] : p);
+  const thin = vols.map((v, i) => i > w.fitEndIx ? 1 : v);
+  assert.deepEqual(fitEndQuality(flat, thin, w.fitEndIx), fitEndQuality(asset, vols, w.fitEndIx));
+  assert.ok(quality(flat.slice(0, w.endIx + 1), thin.slice(0, w.endIx + 1), NaN).some(f => /did not change/.test(f.text)), "a gate through the test end sees the flat test days");
+  // Volumes may be a longer series ending on the same date; they are aligned from the end.
+  assert.deepEqual(fitEndQuality(asset, [5, 5, ...vols], w.fitEndIx), fitEndQuality(asset, vols, w.fitEndIx));
+  // Fewer than FIT + TEST + 1 prices at the fit end blocks the window, as it would in the app.
+  assert.equal(fitEndQuality(asset, vols, FIT + TEST - 1)[0].level, "block");
 });
 
 // A holding shaped like the server report.
