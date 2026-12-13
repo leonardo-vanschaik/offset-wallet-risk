@@ -1,5 +1,5 @@
 import {readFile} from "node:fs/promises";
-import {split, bookSteps, classify, closeGap, earningsInside, proxyProblem, roundLots, RULES, STABLE, DAY, dailyFunding, daily, FIT, fit, HISTORY, phoenixPositions, pickProxy, quality, REF_COINS, REFS,
+import {split, bookSteps, classify, closeGap, earningsInside, exitCost, factLines, noHedgeLeg, proxyProblem, rawAmount, sellable, roundLots, RULES, STABLE, DAY, dailyFunding, daily, FIT, fit, HISTORY, phoenixPositions, pickProxy, quality, REF_COINS, REFS,
   replay, reportEnd, settledEnd, SOL_MINT, stockRoute, stockTicker, TEST, trackingShare, walkForward, WSOL_MINT} from "./risk.js";
 
 // Illustrative quantities only. Every row is identified by mint, like a wallet row.
@@ -15,6 +15,9 @@ export const EXAMPLE = [
   {mint: "52PYbGBTCZrCXJXavXwe254iuZup4JZ1UWgCCFK9Bv7m", units: 1000}         // unrecognized token seen in a public wallet
 ];
 export const MAX_ANALYZED = 12;
+// Exit check limits per report: sell quotes (Jupiter) and token fact lookups (two CoinGecko calls each).
+export const MAX_QUOTES = 20, MAX_FACTS = 8;
+const USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 
 const cache = new Map();
 function cached(key, ms, load) {
@@ -133,6 +136,42 @@ async function stockLink(row, list) {
     return {market, listed: false};
   } catch { return {market, listed: null}; }
 }
+// Exit check (information only, see risk.js). Jupiter's public quote API needs no key and allows 100
+// requests per minute. This server sends at most 80 per minute and keeps each quote 60 seconds. A refused
+// or failed quote becomes a label and never fails the report.
+let jupMinute = 0, jupSent = 0;
+const jupQuote = (mint, amount) => cached("jup:" + mint + ":" + amount, 60_000, async () => {
+  const minute = Math.floor(Date.now() / 60_000);
+  if (minute !== jupMinute) { jupMinute = minute; jupSent = 0; }
+  if (++jupSent > 80) return {status: "unavailable"};
+  const res = await fetch(`https://lite-api.jup.ag/swap/v1/quote?inputMint=${encodeURIComponent(mint)}&outputMint=${USDC_MINT}&amount=${amount}&slippageBps=50`,
+    {signal: AbortSignal.timeout(8000), redirect: "error"});
+  if (res.status === 400) {
+    const code = (await res.json().catch(() => null))?.errorCode;
+    return {status: ["TOKEN_NOT_TRADABLE", "COULD_NOT_FIND_ANY_ROUTE", "NO_ROUTES_FOUND"].includes(code) ? "none" : "unavailable"};
+  }
+  if (!res.ok) throw Error("Jupiter quote unavailable (HTTP " + res.status + ").");
+  const q = await res.json(), out = Number(q.outAmount) / 1e6;
+  if (!(out >= 0) || q.outputMint !== USDC_MINT || String(q.inAmount) !== amount) return {status: "unavailable"};
+  const route = [...new Set((Array.isArray(q.routePlan) ? q.routePlan : []).map(r => String(r?.swapInfo?.label ?? "").slice(0, 30)).filter(Boolean))].slice(0, 5);
+  return {status: "ok", out, impact: num(q.priceImpactPct), route, at: new Date().toISOString()};
+});
+async function sellQuote(h) {
+  const amount = rawAmount(h.units, h.decimals, h.raw);
+  if (!amount) return {status: "unavailable"};
+  const q = await jupQuote(h.mint === SOL_MINT ? WSOL_MINT : h.mint, amount).catch(() => ({status: "unavailable"}));
+  return q.status === "ok" ? {...q, ...exitCost(Number.isFinite(h.usd) && h.usd > 0 ? h.usd : null, q.out)} : q;
+}
+// Facts for a token with no hedge: holder concentration, authorities and pools, from CoinGecko onchain data.
+const tokenFacts = mint => cached("facts:" + mint, 3_600_000, async () => {
+  const base = "/onchain/networks/solana/tokens/" + encodeURIComponent(mint);
+  const [info, pools] = await Promise.all([
+    cg(base + "/info").then(d => d.data?.attributes ?? null).catch(() => null),
+    cg(base + "/pools").then(d => Array.isArray(d.data) ? d.data.map(p => p?.attributes) : null).catch(() => null)]);
+  if (!info && !pools) throw Error("Token facts unavailable.");
+  return factLines(info, pools);
+});
+
 const markets = () => cached("markets", 60_000, () => phx("/v1/view/exchange/markets"));
 const marks = () => cached("marks", 60_000, async () => new Map(((await phx("/v1/markets/stats/latest")).markets || []).map(m => [m.symbol, m.mark_price])));
 const book = sym => cached("book:" + sym, 30_000, () => phx("/v1/view/orderbook/" + encodeURIComponent(sym)));
@@ -304,6 +343,11 @@ async function loadReport(owner, now) {
   // Raw books for every market a hedge leg uses, so legs on the same market are priced as one order.
   const symbols = new Set(holdings.flatMap(h => ["direct", "proxy"].flatMap(k => [h[k]?.replay?.instrument, h[k]?.today?.instrument])).filter(Boolean));
   const books = {};
+  // Exit check, largest holdings first, while the books and positions load.
+  const quoted = holdings.filter(sellable).slice(0, MAX_QUOTES);
+  const exits = Promise.all([
+    pool(quoted, 3, async h => { h.exit = await sellQuote(h); }),
+    pool(quoted.filter(h => noHedgeLeg(h) && h.mint !== SOL_MINT).slice(0, MAX_FACTS), 3, async h => { h.facts = await tokenFacts(h.mint).catch(() => null); })]);
   await Promise.all([...symbols].map(async sym => {
     const m = list.find(x => x.symbol === sym), b = await book(sym).catch(() => null);
     if (m && Array.isArray(b?.bids) && Array.isArray(b?.asks))
@@ -313,6 +357,7 @@ async function loadReport(owner, now) {
   const phoenix = owner
     ? await traderState(owner).then(s => phoenixPositions(s, list, owner)).catch(e => ({ok: false, error: "Phoenix positions could not be read: " + e.message}))
     : {ok: true, status: "example", positions: {}, orders: {}};
+  await exits;
   const sol = refs.SOL ? refs.SOL.slice(-TEST - 1) : [];
   let event = null;
   for (let i = 1; i < sol.length; i++) {

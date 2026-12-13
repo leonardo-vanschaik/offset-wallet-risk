@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {bookSteps, classify, closeGap, DAY, daily, dailyFunding, decide, earningsInside, fillableCoverage, FIT, fit, fitEndQuality, forwardCost, heldOut, holdingCounts, holdingName, impact, legCost, lotCoverage, multiplier, phoenixPositions,
-  priceOrder, proposal, proxyProblem, PUBLISH_LAG, quality, readSettings, replay, reportEnd, residual, roundLots, routeOf, RULES, settingsSearch, settledEnd, SOL_MINT, split, STEPS, stockRoute, stockTicker, stockTracks, strategies, TEST, THRESHOLDS, trackingShare, walkForward} from "../risk.js";
+import {bookSteps, classify, closeGap, DAY, daily, dailyFunding, decide, earningsInside, exitCost, exitShort, exitText, exitValue, factLines, fillableCoverage, FIT, fit, fitEndQuality, forwardCost, heldOut, holdingCounts, holdingName, impact, legCost, lotCoverage, multiplier, phoenixPositions,
+  noHedgeLeg, priceOrder, proposal, proxyProblem, PUBLISH_LAG, quality, rawAmount, sellable, readSettings, replay, reportEnd, residual, roundLots, routeOf, RULES, settingsSearch, settledEnd, SOL_MINT, split, STEPS, stockRoute, stockTicker, stockTracks, strategies, TEST, THRESHOLDS, trackingShare, walkForward} from "../risk.js";
 
 const JUP_MINT = "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN";
 const market = (symbol, coin, extra = {}) => ({symbol, marketStatus: "active", baseLotsDecimals: 2, takerFee: 0.00035,
@@ -779,4 +779,89 @@ test("stock basis: the held-out decision and the held-out strategies ignore the 
   h.direct.today.basis = 0.5;
   assert.equal(JSON.stringify([decide(h, 1, RULES, "replay"), strategies([h], 1, RULES, BOOKS)]), before);
   assert.notDeepEqual(decide(h, 1, RULES, "today").options.direct.left, JSON.parse(before)[0].options.direct.left);
+
+// Exit check: what selling a holding returns today, and facts about tokens that cannot be hedged.
+test("exit: raw token amount without float error", () => {
+  assert.equal(rawAmount(2300, 6, "2300000000"), "2300000000", "a wallet row carries its raw balance");
+  assert.equal(rawAmount(2_000_000_000, 5, null), "200000000000000", "an example row is converted from units");
+  assert.equal(rawAmount(0.1 + 0.2, 9, null), "300000000");
+  assert.equal(rawAmount(60, 9, null), "60000000000");
+  assert.equal(rawAmount(1.5, 0, null), "1", "whole units only at zero decimals, rounded down");
+  assert.equal(rawAmount(123456789.123456789, 9, null).length, 18);
+  assert.equal(rawAmount(0.00000012, 9, null), "120", "a small balance prints in exponent form");
+  assert.equal(rawAmount(0.0000001, 6, null), null, "less than one raw unit");
+  assert.equal(rawAmount(0, 6, "0"), null);
+  assert.equal(rawAmount(5, 6, "12x"), "5000000", "a malformed raw balance falls back to units");
+  assert.equal(rawAmount(5, NaN, null), null);
+  assert.equal(rawAmount(-1, 6, null), null);
+  assert.equal(rawAmount(1e22, 6, null), null);
+});
+
+test("exit: value to compare a sell quote with", () => {
+  assert.equal(exitValue({usd: 500, value: 480, units: 10, price: 49}), 500, "units times the CoinGecko price first");
+  assert.equal(exitValue({usd: NaN, value: 480, units: 10, price: 49}), 480, "then the value the wallet endpoint reports");
+  assert.equal(exitValue({usd: NaN, value: NaN, units: 10, price: 49}), 490, "then units times the pool price");
+  assert.equal(exitValue({usd: NaN, value: null, units: 10, price: NaN}), null);
+});
+
+test("exit: cost of selling against the reference value", () => {
+  assert.deepEqual(exitCost(1000, 950), {out: 950, value: 1000, cost: 50, share: 0.05});
+  assert.deepEqual(exitCost(1000, 1002), {out: 1002, value: 1000, cost: -2, share: -0.002});
+  assert.deepEqual(exitCost(null, 950), {out: 950, value: null, cost: null, share: null}, "no reference value: only the proceeds");
+  assert.equal(exitCost(1000, NaN), null);
+  assert.equal(exitCost(1000, -1), null);
+});
+
+test("exit: token facts are stated as facts, warnings only for live authorities and a known honeypot", () => {
+  // Token info and pools as CoinGecko returned them for a pump.fun token in the kit sample wallet (13 Dec 2026).
+  const arc = {gt_score: 52.20779220779222, holders: {count: 1076, distribution_percentage: {top_10: "92.9864", "11_20": "2.0406", "21_40": "0.978", rest: "3.995"}},
+    mint_authority: "no", freeze_authority: "no", is_honeypot: "unknown"};
+  const pools = [{reserve_in_usd: "8588.1557", pool_created_at: "2026-09-15T14:13:00Z"}, {reserve_in_usd: "1816.8956", pool_created_at: "2026-09-15T20:20:41Z"}];
+  const lines = factLines(arc, pools);
+  const text = lines.map(l => l.text).join(" | ");
+  assert.match(text, /Top 10 holders own 93\.0% of the supply \(1,076 holders\)/);
+  assert.match(text, /Largest pool holds \$8,588, created 2026-09-15/);
+  assert.match(text, /Mint authority: revoked/); assert.match(text, /Freeze authority: revoked/);
+  assert.match(text, /Honeypot check: unknown/);
+  assert.match(text, /GeckoTerminal score 52 of 100/);
+  assert.ok(lines.every(l => l.level === "info"), "nothing here is a warning");
+  const live = factLines({...arc, mint_authority: "yes", freeze_authority: "yes", is_honeypot: "yes"}, []);
+  assert.deepEqual(live.filter(l => l.level === "warn").map(l => l.text.split(":")[0]), ["Mint authority is live", "Freeze authority is live", "Honeypot check"]);
+  assert.match(live.map(l => l.text).join(" | "), /No liquidity pool found/);
+  const unknown = factLines({mint_authority: null, freeze_authority: null, holders: null}, null);
+  assert.match(unknown.map(l => l.text).join(" | "), /Mint authority: not reported/);
+  assert.ok(!unknown.some(l => /Top 10/.test(l.text)), "a missing figure is left out, not shown as zero");
+  assert.deepEqual(factLines(null, null), []);
+});
+
+test("exit: which holdings get a sell quote and token facts", () => {
+  assert.equal(sellable({units: 10, kind: "proxy", usd: 500}), true);
+  assert.equal(sellable({units: 10, kind: "cash", usd: 500}), false, "cash needs no sale");
+  assert.equal(sellable({units: 0, kind: "none", usd: NaN}), false);
+  assert.equal(sellable({units: 10, kind: "none", usd: 0.4, value: 0.4}), false, "holdings under $1 are skipped");
+  assert.equal(sellable({units: 10, kind: "none", usd: NaN, value: NaN, price: NaN}), true, "a holding with no known value gets a quote");
+  assert.equal(sellable({units: 10, kind: "none", usd: NaN, value: 5000, price: 500}), true, "a reported value that is not counted still gets a quote");
+  assert.equal(noHedgeLeg({kind: "none"}), true);
+  assert.equal(noHedgeLeg({kind: "proxy", proxy: {}}), false);
+  assert.equal(noHedgeLeg({kind: "direct", direct: {today: {unverified: false}}}), false);
+  assert.equal(noHedgeLeg({kind: "stock", direct: {today: {unverified: true}}}), true, "an unverified route is never chosen");
+  assert.equal(noHedgeLeg({kind: "cash"}), false);
+});
+
+test("exit: the sell line states proceeds, the gap to the CoinGecko value, time and route", () => {
+  const ok = {status: "ok", ...exitCost(1000, 950), impact: 0.0312, route: ["Raydium", "Whirlpool"], at: "2026-12-13T00:41:07.123Z"};
+  assert.equal(exitText(ok), "Sell all now: receive $950 USDC. That is $50.00 (5.0%) less than its $1,000 value at the CoinGecko price. Jupiter quote at 2026-12-13 00:41 UTC, price impact 3.1%, route Raydium, Whirlpool.");
+  assert.equal(exitShort(ok), "selling it all now costs $50.00 (5.0% of its value)");
+  const better = {status: "ok", ...exitCost(1000, 1002), impact: 0.0001, route: [], at: "2026-12-13T00:41:07Z"};
+  assert.match(exitText(better), /That is \$2\.00 \(0\.20%\) more than its \$1,000 value/);
+  assert.match(exitText(better), /price impact 0\.01%\.$/);
+  assert.equal(exitShort(better), "selling it all now returns $2.00 (0.20%) more than its value");
+  const blind = {status: "ok", ...exitCost(null, 3.12), impact: NaN, route: ["Pump.fun"], at: "2026-12-13T00:41:07Z"};
+  assert.equal(exitText(blind), "Sell all now: receive $3.12 USDC. No reliable value to compare it with. Jupiter quote at 2026-12-13 00:41 UTC, route Pump.fun.");
+  assert.equal(exitShort(blind), "selling it all now returns $3.12");
+  assert.equal(exitText({status: "none"}), "Sell all now: Jupiter finds no sell route for this token.");
+  assert.equal(exitShort({status: "none"}), "Jupiter finds no sell route");
+  assert.equal(exitText({status: "unavailable"}), "Sell all now: quote unavailable.");
+  assert.equal(exitShort({status: "unavailable"}), "");
+  assert.equal(exitText(undefined), ""); assert.equal(exitShort(undefined), "");
 });

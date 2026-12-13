@@ -822,3 +822,91 @@ function replayOrder(symbol, legs, book, len) {
   path[len - 1] += last;
   return {placed: true, qty, trade: first + last, funding, total: path.at(-1), path};
 }
+
+// Exit check. What selling a holding returns today (a Jupiter quote, fetched by the server), and facts
+// about a token that cannot be hedged. These are information only: no decision rule uses them.
+
+// Raw token amount of a balance, as a decimal string, for a swap quote. A wallet row carries its raw
+// balance. An example row is converted from units and decimals with string arithmetic (no float product).
+export function rawAmount(units, decimals, raw) {
+  if (typeof raw === "string" && /^\d+$/.test(raw) || typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0)
+    return BigInt(raw) > 0n ? String(BigInt(raw)) : null;
+  if (!(units > 0) || !(units < 1e21) || !Number.isInteger(decimals) || decimals < 0 || decimals > 18) return null;
+  // 15 significant digits is all a float carries. Shift the decimal point in the printed digits and cut
+  // the rest, so the amount is never more than the balance.
+  const [mantissa, exp = "0"] = units.toPrecision(15).split("e");
+  const digits = mantissa.replace(".", ""), point = mantissa.includes(".") ? mantissa.indexOf(".") : mantissa.length;
+  const keep = point + Number(exp) + decimals;
+  if (keep <= 0) return null;
+  const n = BigInt(keep >= digits.length ? digits + "0".repeat(keep - digits.length) : digits.slice(0, keep));
+  return n > 0n ? String(n) : null;
+}
+
+// The dollar value a sell quote is compared with: units times the CoinGecko price, else the value the
+// wallet endpoint reports, else units times the pool price. null when none is known.
+export function exitValue(h) {
+  for (const v of [h.usd, h.value, h.units * h.price]) if (Number.isFinite(v) && v > 0) return v;
+  return null;
+}
+
+// Cost of selling: reference value minus proceeds (fees, price impact and any price difference between
+// CoinGecko and the route). Negative means the route pays more than the reference price.
+export function exitCost(value, out) {
+  if (!Number.isFinite(out) || out < 0) return null;
+  const known = Number.isFinite(value) && value > 0;
+  return {out, value: known ? value : null, cost: known ? value - out : null, share: known ? (value - out) / value : null};
+}
+
+// Facts about a token from CoinGecko's onchain token info and pools, as plain lines. A live mint or freeze
+// authority and a confirmed honeypot are warnings. Everything else is stated without a judgment, and a
+// figure CoinGecko does not report is left out or shown as not reported.
+export function factLines(info, pools) {
+  if (!info && !pools) return [];
+  const lines = [], add = (text, level = "info") => lines.push({level, text});
+  const top = Number(info?.holders?.distribution_percentage?.top_10), count = Number(info?.holders?.count);
+  if (Number.isFinite(top) && info?.holders?.distribution_percentage?.top_10 != null)
+    add(`Top 10 holders own ${top.toFixed(1)}% of the supply${Number.isFinite(count) && count > 0 ? ` (${count.toLocaleString("en-US")} holders)` : ""}.`);
+  if (Array.isArray(pools)) {
+    const best = pools.map(p => ({usd: Number(p?.reserve_in_usd), created: String(p?.pool_created_at || "").slice(0, 10)})).filter(p => Number.isFinite(p.usd)).sort((a, b) => b.usd - a.usd)[0];
+    add(best ? `Largest pool holds ${usd(best.usd)}${best.created ? ", created " + best.created : ""}.` : "No liquidity pool found.");
+  }
+  const authority = (name, v, risk) => v === "yes" ? add(`${name} authority is live: ${risk}.`, "warn") : add(`${name} authority: ${v === "no" ? "revoked" : "not reported"}.`);
+  if (info) {
+    authority("Mint", info.mint_authority, "the supply can grow");
+    authority("Freeze", info.freeze_authority, "the issuer can freeze this token");
+    if (info.is_honeypot === "yes") add("Honeypot check: CoinGecko reports this token as a honeypot.", "warn");
+    else add(`Honeypot check: ${info.is_honeypot === "no" ? "passed" : "unknown"}.`);
+    if (Number.isFinite(info.gt_score)) add(`GeckoTerminal score ${Math.round(info.gt_score)} of 100 (GeckoTerminal's own quality score, not a rating by this app).`);
+  }
+  return lines;
+}
+
+// A holding gets a sell quote when it has a balance, is not cash, and is worth $1 or more by any
+// measure (or has no known value at all).
+export function sellable(h) {
+  if (!(h.units > 0) || h.kind === "cash") return false;
+  const v = exitValue(h);
+  return v === null || v >= 1;
+}
+// No hedge leg that the rule could choose: no proxy, and no direct leg or only an unverified one.
+export const noHedgeLeg = h => h.kind !== "cash" && !h.proxy && !(h.direct && !h.direct.today?.unverified);
+
+const finePct = x => (Math.abs(x) * 100).toFixed(Math.abs(x) < 0.01 ? 2 : 1) + "%";
+// The sell line for a holding. x is its exit record: {status: "ok", out, value, cost, share, impact, route, at},
+// {status: "none"} when Jupiter finds no route, or {status: "unavailable"}.
+export function exitText(x) {
+  if (!x) return "";
+  if (x.status === "none") return "Sell all now: Jupiter finds no sell route for this token.";
+  if (x.status !== "ok") return "Sell all now: quote unavailable.";
+  const versus = x.cost == null ? "No reliable value to compare it with."
+    : `That is ${usd(Math.abs(x.cost))} (${finePct(x.share)}) ${x.cost >= 0 ? "less" : "more"} than its ${usd(x.value)} value at the CoinGecko price.`;
+  const when = String(x.at || "").slice(0, 16).replace("T", " ");
+  return `Sell all now: receive ${usd(x.out)} USDC. ${versus} Jupiter quote${when ? " at " + when + " UTC" : ""}${Number.isFinite(x.impact) ? ", price impact " + finePct(x.impact) : ""}${x.route?.length ? ", route " + x.route.join(", ") : ""}.`;
+}
+// The same in a few words, for lists and verdicts. Empty when there is no quote.
+export function exitShort(x) {
+  if (x?.status === "none") return "Jupiter finds no sell route";
+  if (x?.status !== "ok") return "";
+  if (x.cost == null) return `selling it all now returns ${usd(x.out)}`;
+  return x.cost >= 0 ? `selling it all now costs ${usd(x.cost)} (${finePct(x.share)} of its value)` : `selling it all now returns ${usd(-x.cost)} (${finePct(x.share)}) more than its value`;
+}
