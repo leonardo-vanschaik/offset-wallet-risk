@@ -47,6 +47,8 @@ const isDust = h => !h.path && h.kind !== "cash" && !(value(h) >= 1);
 async function load(address, push = true) {
   const index = ++request;
   $("status").textContent = "Reading holdings, Phoenix markets, funding and dated prices...";
+  // Phoenix limits requests, so a first report for a wallet with many markets takes longer.
+  const slow = setTimeout(() => { if (index === request) $("status").textContent = "Still reading. A first report for a wallet with many Phoenix markets can take 15 seconds or more."; }, 6000);
   try {
     const res = await fetch("/api/report" + (address ? "?wallet=" + encodeURIComponent(address) : ""));
     const data = await res.json();
@@ -65,7 +67,7 @@ async function load(address, push = true) {
     drawSummary(); drawRows(); render();
   } catch (e) {
     if (index === request) $("status").textContent = e.message + (report ? " The previous result is still shown." : "");
-  }
+  } finally { clearTimeout(slow); }
 }
 
 function drawSummary() {
@@ -483,6 +485,7 @@ $("scan").addEventListener("submit", e => {
 });
 $("example").addEventListener("click", () => { $("wallet").value = ""; $("formError").hidden = true; load(""); });
 // A real public wallet for a first look: the sample wallet of the CoinGecko Builder Kit (tokenized stocks, SOL, imitation tokens).
+// The server serves this wallet outside its request budget (SAMPLE_WALLET in server.js).
 const SAMPLE_WALLET = "4gtnFprfzM2CRtRZeh8BuscNFTKvkvF4Cfzb1uneuAJs";
 $("sample").addEventListener("click", () => { $("wallet").value = SAMPLE_WALLET; $("formError").hidden = true; load(SAMPLE_WALLET); });
 

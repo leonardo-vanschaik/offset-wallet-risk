@@ -10,9 +10,12 @@ function address(s) {
   const bytes=n ? Math.ceil(n.toString(16).length/2) : 0;
   return s.match(/^1*/)[0].length+bytes===32;
 }
-// Wallet reports that are not in the cache, per minute. A cold report for 20 new coins uses up to about 60
-// CoinGecko calls, and the key allows 500 a minute. Cached reports and the example do not count (the example
-// is cached for 45 seconds and falls back to its snapshot).
+// Limits apply only to wallet reports that are not in the cache: at most 8 a minute and 5 at once. A cold
+// report for 20 new coins uses up to about 60 CoinGecko calls (the key allows 500 a minute) and 3 Phoenix
+// requests per market. Cached reports, the example and the sample wallet behind the "Try a real wallet"
+// button are always served: each of the two loads at most once per cache period, and the example falls
+// back to its snapshot.
+const SAMPLE_WALLET="4gtnFprfzM2CRtRZeh8BuscNFTKvkvF4Cfzb1uneuAJs";
 const takeBudget=minuteBudget(8);
 let inflight=0;
 createServer(async (req,res) => {
@@ -39,10 +42,9 @@ createServer(async (req,res) => {
     if(url.pathname!=="/api/report") return send(404,"{}");
     const owner=url.searchParams.get("wallet");
     if(owner!==null && !address(owner)) return send(400,JSON.stringify({error:"Enter a valid Solana wallet address."}));
-    const busy=()=>send(429,JSON.stringify({error:"Service is busy. Try again in one minute."}));
-    if(inflight>=5) return busy();
-    if(owner!==null && !reportCached(owner) && !takeBudget()) return busy();
-    inflight++;
-    try{return send(200,JSON.stringify(await report(owner)));}finally{inflight--;}
+    const limited=owner!==null && owner!==SAMPLE_WALLET && !reportCached(owner);
+    if(limited && (inflight>=5 || !takeBudget())) return send(429,JSON.stringify({error:"Service is busy. Try again in one minute."}));
+    if(limited) inflight++;
+    try{return send(200,JSON.stringify(await report(owner)));}finally{if(limited) inflight--;}
   }catch(e){return send(503,JSON.stringify({error:e.message}));}
 }).listen(Number(process.env.PORT||3373),"0.0.0.0");

@@ -827,13 +827,14 @@ function replayOrder(symbol, legs, book, len) {
 // about a token that cannot be hedged. These are information only: no decision rule uses them.
 
 // Raw token amount of a balance, as a decimal string, for a swap quote. A wallet row carries its raw
-// balance. An example row is converted from units and decimals with string arithmetic (no float product).
+// balance, which is used as it is. An example row is converted from units and decimals with string
+// arithmetic (no float product). A float carries 15 significant digits, so that amount can differ from
+// the balance by about one part in 10^15.
 export function rawAmount(units, decimals, raw) {
   if (typeof raw === "string" && /^\d+$/.test(raw) || typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0)
     return BigInt(raw) > 0n ? String(BigInt(raw)) : null;
   if (!(units > 0) || !(units < 1e21) || !Number.isInteger(decimals) || decimals < 0 || decimals > 18) return null;
-  // 15 significant digits is all a float carries. Shift the decimal point in the printed digits and cut
-  // the rest, so the amount is never more than the balance.
+  // Shift the decimal point in the 15 printed digits and cut the digits past the token's decimals.
   const [mantissa, exp = "0"] = units.toPrecision(15).split("e");
   const digits = mantissa.replace(".", ""), point = mantissa.includes(".") ? mantissa.indexOf(".") : mantissa.length;
   const keep = point + Number(exp) + decimals;
@@ -842,8 +843,9 @@ export function rawAmount(units, decimals, raw) {
   return n > 0n ? String(n) : null;
 }
 
-// The dollar value a sell quote is compared with: units times the CoinGecko price, else the value the
-// wallet endpoint reports, else units times the pool price. null when none is known.
+// The best known dollar value of a holding, used only to decide whether it is worth a sell quote: units
+// times the CoinGecko price, else the value the wallet endpoint reports, else units times the pool
+// price. null when none is known. (The quote itself is compared with the counted value only, see exitRecord.)
 export function exitValue(h) {
   for (const v of [h.usd, h.value, h.units * h.price]) if (Number.isFinite(v) && v > 0) return v;
   return null;
@@ -889,9 +891,47 @@ export function sellable(h) {
   return v === null || v >= 1;
 }
 // No hedge leg that the rule could choose: no proxy, and no direct leg or only an unverified one.
-export const noHedgeLeg = h => h.kind !== "cash" && !h.proxy && !(h.direct && !h.direct.today?.unverified);
+// A row that was not analyzed (skipped) is not in this group: its routes are unknown.
+export const noHedgeLeg = h => h.kind !== "cash" && !h.skipped && !h.proxy && !(h.direct && !h.direct.today?.unverified);
+
+// Which holdings get a sell quote and which get token facts. Quotes go to the largest counted values
+// first, then to holdings without a counted value in wallet order, so tokens with an inflated reported
+// value cannot take the quotes of real holdings. Facts go to quoted holdings with no hedge leg.
+export function exitTargets(holdings, maxQuotes, maxFacts) {
+  const counted = h => Number.isFinite(h.usd) ? h.usd : -1;
+  const quotes = holdings.filter(sellable).sort((a, b) => counted(b) - counted(a)).slice(0, maxQuotes);
+  return {quotes, facts: quotes.filter(h => noHedgeLeg(h) && h.mint !== SOL_MINT).slice(0, maxFacts)};
+}
+
+export const USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+// Turn a Jupiter quote answer (HTTP status and JSON body) for selling `amount` raw units to USDC into a
+// record. USDC has 6 decimals. priceImpactPct is a fraction. A body for another amount or output is refused.
+export function readQuote(status, body, amount, at) {
+  if (status === 400) {
+    // A balance too large for any route: Jupiter names the largest part it can sell.
+    if (body?.errorCode === "ROUTE_PLAN_DOES_NOT_CONSUME_ALL_THE_AMOUNT") {
+      const part = Number(body.meta?.partialInAmount) / Number(amount), out = Number(body.meta?.partialOutAmount) / 1e6;
+      return part > 0 && part < 1 && out > 0 ? {status: "partial", part, out, impact: NaN, route: [], at} : {status: "none"};
+    }
+    return {status: ["TOKEN_NOT_TRADABLE", "COULD_NOT_FIND_ANY_ROUTE", "NO_ROUTES_FOUND"].includes(body?.errorCode) ? "none" : "unavailable"};
+  }
+  const out = Number(body?.outAmount) / 1e6;
+  if (status !== 200 || !(out >= 0) || body.outputMint !== USDC_MINT || String(body.inAmount) !== String(amount)) return {status: "unavailable"};
+  const impact = body.priceImpactPct == null || body.priceImpactPct === "" ? NaN : Number(body.priceImpactPct);
+  const route = [...new Set((Array.isArray(body.routePlan) ? body.routePlan : []).map(r => String(r?.swapInfo?.label ?? "").slice(0, 30)).filter(Boolean))].slice(0, 5);
+  return {status: "ok", out, impact, route, at};
+}
+// A holding's exit record: the quote plus the gap to the counted value (h.usd). A value that is not
+// counted (see data.js: thin pools, no coin ID) is no reference. A partial route compares with that part.
+export function exitRecord(h, q) {
+  const value = Number.isFinite(h.usd) && h.usd > 0 ? h.usd : null;
+  if (q.status === "ok") return {...q, ...exitCost(value, q.out)};
+  if (q.status === "partial") return {...q, ...exitCost(value === null ? null : value * q.part, q.out)};
+  return q;
+}
 
 const finePct = x => (Math.abs(x) * 100).toFixed(Math.abs(x) < 0.01 ? 2 : 1) + "%";
+const partPct = p => p >= 0.995 ? "more than 99%" : p < 0.005 ? "less than 1%" : Math.round(p * 100) + "%";
 // The sell line for a holding. x is its exit record: {status: "ok", out, value, cost, share, impact, route, at},
 // {status: "partial", part, ...} when Jupiter can route only the share `part` of the balance (value and cost
 // then refer to that part), {status: "none"} when Jupiter finds no route, or {status: "unavailable"}.
@@ -900,16 +940,19 @@ export function exitText(x) {
   if (x.status === "none") return "Sell all now: Jupiter finds no sell route for this token. A reported value or pool reserve cannot be realized there.";
   if (x.status !== "ok" && x.status !== "partial") return "Sell all now: quote unavailable.";
   const partial = x.status === "partial";
+  // One precision for the three dollar figures of the line, so they add up as printed.
+  const digits = Math.abs(x.cost) < 100 ? 2 : 0;
+  const $ = x.cost == null ? usd : n => "$" + Math.abs(n).toLocaleString("en-US", {minimumFractionDigits: digits, maximumFractionDigits: digits});
   const versus = x.cost == null ? "No reliable value to compare it with."
-    : `That is ${usd(Math.abs(x.cost))} (${finePct(x.share)}) ${x.cost >= 0 ? "less" : "more"} than ${partial ? "the" : "its"} ${usd(x.value)} value${partial ? " of that part" : ""} at the CoinGecko price.`;
+    : `That is ${$(x.cost)} (${finePct(x.share)}) ${x.cost >= 0 ? "less" : "more"} than ${partial ? "the" : "its"} ${$(x.value)} value${partial ? " of that part" : ""} at the CoinGecko price.`;
   const when = String(x.at || "").slice(0, 16).replace("T", " ");
-  const lead = partial ? `Jupiter cannot route the full amount. Its largest route sells ${Math.round(x.part * 100)}% of the holding for ${usd(x.out)} USDC.` : `receive ${usd(x.out)} USDC.`;
+  const lead = partial ? `Jupiter cannot route the full amount. Its largest route sells ${partPct(x.part)} of the holding for ${$(x.out)} USDC.` : `receive ${$(x.out)} USDC.`;
   return `Sell all now: ${lead} ${versus} Jupiter quote${when ? " at " + when + " UTC" : ""}${Number.isFinite(x.impact) ? ", price impact " + finePct(x.impact) : ""}${x.route?.length ? ", route " + x.route.join(", ") : ""}.`;
 }
 // The same in a few words, for lists and verdicts. Empty when there is no quote.
 export function exitShort(x) {
   if (x?.status === "none") return "Jupiter finds no sell route";
-  if (x?.status === "partial") return `Jupiter can sell only ${Math.round(x.part * 100)}% of it now`;
+  if (x?.status === "partial") return `Jupiter can sell only ${partPct(x.part)} of it now`;
   if (x?.status !== "ok") return "";
   if (x.cost == null) return `selling it all now returns ${usd(x.out)}`;
   return x.cost >= 0 ? `selling it all now costs ${usd(x.cost)} (${finePct(x.share)} of its value)` : `selling it all now returns ${usd(-x.cost)} (${finePct(x.share)}) more than its value`;

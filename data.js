@@ -1,6 +1,6 @@
 import {readFile} from "node:fs/promises";
-import {split, bookSteps, classify, closeGap, earningsInside, exitCost, factLines, noHedgeLeg, proxyProblem, rawAmount, sellable, roundLots, RULES, STABLE, DAY, dailyFunding, daily, FIT, fit, HISTORY, phoenixPositions, pickProxy, quality, REF_COINS, REFS,
-  replay, reportEnd, settledEnd, SOL_MINT, stockRoute, stockTicker, TEST, trackingShare, walkForward, WSOL_MINT} from "./risk.js";
+import {split, bookSteps, classify, closeGap, earningsInside, exitRecord, exitTargets, factLines, proxyProblem, rawAmount, readQuote, roundLots, RULES, STABLE, DAY, dailyFunding, daily, FIT, fit, HISTORY, phoenixPositions, pickProxy, quality, REF_COINS, REFS,
+  replay, reportEnd, settledEnd, SOL_MINT, stockRoute, stockTicker, TEST, trackingShare, USDC_MINT, walkForward, WSOL_MINT} from "./risk.js";
 
 // Illustrative quantities only. Every row is identified by mint, like a wallet row.
 export const EXAMPLE = [
@@ -18,18 +18,26 @@ export const EXAMPLE = [
 export const MAX_ANALYZED = 20;
 // Exit check limits per report: sell quotes (Jupiter) and token fact lookups (two CoinGecko calls each).
 export const MAX_QUOTES = 20, MAX_FACTS = 8;
-const USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+// The exit check may add at most this long to a report. Later answers show as "quote unavailable".
+const EXIT_DEADLINE = 8000;
 
-const cache = new Map();
-function cached(key, ms, load) {
-  const item = cache.get(key);
-  if (item?.until > Date.now()) return item.promise;
-  const promise = Promise.resolve().then(load);
-  cache.set(key, {promise, until: Date.now() + ms});
-  promise.catch(() => { if (cache.get(key)?.promise === promise) cache.delete(key); });
-  if (cache.size > 500) cache.delete(cache.keys().next().value);
-  return promise;
+// A cache of loads by key. A load in progress is shared by every caller. An entry lives for `ms` after
+// its load ends, so a slow load is still served from the cache. A failed load is not kept.
+export function cacheStore(clock = Date.now, max = 500) {
+  const map = new Map();
+  function cached(key, ms, load) {
+    const item = map.get(key);
+    if (item?.until > clock()) return item.promise;
+    const entry = {until: Infinity};
+    entry.promise = Promise.resolve().then(load);
+    map.set(key, entry);
+    entry.promise.then(() => { entry.until = clock() + ms; }, () => { if (map.get(key) === entry) map.delete(key); });
+    if (map.size > max) map.delete(map.keys().next().value);
+    return entry.promise;
+  }
+  return {cached, has: key => map.get(key)?.until > clock(), forget: key => map.delete(key)};
 }
+const store = cacheStore(), cached = store.cached;
 async function pool(items, size, work) {
   const out = Array(items.length);
   let next = 0;
@@ -53,31 +61,44 @@ async function cg(path) {
 // slot.limited(hold, slow) reports a refusal by the server: no request starts for `hold` ms, and for
 // `slow` ms after now requests start one a second.
 export function pacer(rate, burst, clock = Date.now, sleep = ms => new Promise(r => setTimeout(r, ms))) {
-  let tokens = burst, stamp = clock(), slowUntil = 0, queue = Promise.resolve();
-  const slot = () => queue = queue.then(async () => {
-    const r = clock() < slowUntil ? 1 : rate;
-    tokens = Math.min(burst, tokens + Math.max(0, clock() - stamp) / 1000 * r); stamp = Math.max(stamp, clock());
-    if (tokens < 1) { await sleep(Math.max(0, stamp - clock()) + (1 - tokens) / r * 1000); tokens = 1; stamp = clock(); }
+  let tokens = burst, stamp = clock(), holdUntil = 0, slowUntil = 0, queue = Promise.resolve();
+  const run = async () => {
+    for (;;) {
+      // A hold can start or grow while this request waits, so it is checked again after every wait.
+      if (clock() < holdUntil) { await sleep(holdUntil - clock()); continue; }
+      const r = clock() < slowUntil ? 1 : rate, now = clock();
+      if (now > stamp) { tokens = Math.min(burst, tokens + (now - stamp) / 1000 * r); stamp = now; }
+      if (tokens >= 1 - 1e-9) break;
+      await sleep(Math.max(1, Math.ceil(Math.max(0, stamp - now) + (1 - tokens) / r * 1000)));
+    }
     tokens -= 1;
-  });
-  slot.limited = (hold, slow) => { tokens = 0; stamp = clock() + hold - 1000; slowUntil = clock() + slow; };
+  };
+  const slot = () => {
+    const next = queue.then(run);
+    queue = next.catch(() => {});   // one failed wait does not block the requests behind it
+    return next;
+  };
+  // One request may start when the hold ends (the stamp is set one second before it), then the slow rate applies.
+  slot.limited = (hold, slow) => { tokens = 0; holdUntil = Math.max(holdUntil, clock() + hold); stamp = holdUntil - 1000; slowUntil = Math.max(slowUntil, clock() + slow); };
   return slot;
 }
 // Phoenix's public API accepts a burst of about 20 requests and then about one a second, and answers
 // HTTP 429 with Retry-After 2 beyond that (measured on 13 Dec 2026). A cold report needs 3 requests per
-// market. Requests start in a burst of 10 and then 8 a second. After a 429 every request waits for
-// Retry-After (capped at 5 seconds) and then they go one a second for 10 seconds, so requests do not use
-// up their attempts against each other. A 429 or a server error is retried, up to six attempts.
+// market (book, funding, candles), so a wallet with many new markets is slow by this limit: about one
+// second per request past the burst. Requests start in a burst of 10 and then 8 a second while Phoenix
+// accepts them. After a 429 every request, waiting or new, holds for Retry-After (capped at 5 seconds),
+// and then they go one a second for 30 seconds, so requests do not use up their attempts against each
+// other. A 429 is retried up to six times and a server error up to three times.
 const phxSlot = pacer(8, 10);
 async function phx(path) {
   for (let attempt = 1; ; attempt++) {
     await phxSlot();
     const res = await fetch("https://perp-api.phoenix.trade" + path, {signal: AbortSignal.timeout(12_000), redirect: "error"});
     if (res.ok) return res.json();
-    if (attempt >= 6 || (res.status !== 429 && res.status < 500)) throw Error("Phoenix data unavailable (HTTP " + res.status + ").");
     const wait = Math.min(5, Number(res.headers.get("retry-after")) || attempt) * 1000;
-    if (res.status === 429) phxSlot.limited(wait, 10_000);
-    else await new Promise(r => setTimeout(r, wait));
+    if (res.status === 429) phxSlot.limited(wait, 30_000);
+    if (res.status === 429 ? attempt >= 6 : attempt >= 3 || res.status < 500) throw Error("Phoenix data unavailable (HTTP " + res.status + ").");
+    if (res.status !== 429) await new Promise(r => setTimeout(r, wait));
   }
 }
 const num = v => v === null || v === undefined || v === "" ? NaN : Number(v);
@@ -152,9 +173,10 @@ async function stockLink(row, list) {
     return {market, listed: false};
   } catch { return {market, listed: null}; }
 }
-// Exit check (information only, see risk.js). Jupiter's public quote API needs no key and allows 100
-// requests per minute. This server sends at most 80 per minute and keeps each quote 60 seconds. A refused
-// or failed quote becomes a label and never fails the report.
+// Exit check (information only, see risk.js). Jupiter's public quote API needs no key. Its rate limit
+// header showed 100 requests per window on 13 Dec 2026 (the window length is not documented here). This
+// server sends at most 80 a minute and keeps each quote 60 seconds. A refused or failed quote becomes a
+// label and never fails the report.
 let jupMinute = 0, jupSent = 0;
 const jupQuote = (mint, amount) => cached("jup:" + mint + ":" + amount, 60_000, async () => {
   const minute = Math.floor(Date.now() / 60_000);
@@ -162,46 +184,42 @@ const jupQuote = (mint, amount) => cached("jup:" + mint + ":" + amount, 60_000, 
   if (++jupSent > 80) return {status: "unavailable"};
   const res = await fetch(`https://lite-api.jup.ag/swap/v1/quote?inputMint=${encodeURIComponent(mint)}&outputMint=${USDC_MINT}&amount=${amount}&slippageBps=50`,
     {signal: AbortSignal.timeout(8000), redirect: "error"});
-  if (res.status === 400) {
-    const e = await res.json().catch(() => null), code = e?.errorCode;
-    // A balance too large for any route: Jupiter names the largest part it can sell.
-    if (code === "ROUTE_PLAN_DOES_NOT_CONSUME_ALL_THE_AMOUNT") {
-      const part = Number(e.meta?.partialInAmount) / Number(amount), out = Number(e.meta?.partialOutAmount) / 1e6;
-      return part > 0 && part < 1 && out > 0 ? {status: "partial", part, out, impact: NaN, route: [], at: new Date().toISOString()} : {status: "none"};
-    }
-    return {status: ["TOKEN_NOT_TRADABLE", "COULD_NOT_FIND_ANY_ROUTE", "NO_ROUTES_FOUND"].includes(code) ? "none" : "unavailable"};
-  }
-  if (!res.ok) throw Error("Jupiter quote unavailable (HTTP " + res.status + ").");
-  const q = await res.json(), out = Number(q.outAmount) / 1e6;
-  if (!(out >= 0) || q.outputMint !== USDC_MINT || String(q.inAmount) !== amount) return {status: "unavailable"};
-  const route = [...new Set((Array.isArray(q.routePlan) ? q.routePlan : []).map(r => String(r?.swapInfo?.label ?? "").slice(0, 30)).filter(Boolean))].slice(0, 5);
-  return {status: "ok", out, impact: num(q.priceImpactPct), route, at: new Date().toISOString()};
+  // A failure that may pass (rate limit, server error) is thrown, so it is not kept in the cache.
+  if (!res.ok && res.status !== 400) throw Error("Jupiter quote unavailable (HTTP " + res.status + ").");
+  return readQuote(res.status, await res.json().catch(() => null), amount, new Date().toISOString());
 });
 async function sellQuote(h) {
   const amount = rawAmount(h.units, h.decimals, h.raw);
   if (!amount) return {status: "unavailable"};
-  const q = await jupQuote(h.mint === SOL_MINT ? WSOL_MINT : h.mint, amount).catch(() => ({status: "unavailable"}));
-  const value = Number.isFinite(h.usd) && h.usd > 0 ? h.usd : null;
-  return q.status === "ok" ? {...q, ...exitCost(value, q.out)} : q.status === "partial" ? {...q, ...exitCost(value === null ? null : value * q.part, q.out)} : q;
+  return exitRecord(h, await jupQuote(h.mint === SOL_MINT ? WSOL_MINT : h.mint, amount).catch(() => ({status: "unavailable"})));
 }
 // Facts for a token with no hedge: holder concentration, authorities and pools, from CoinGecko onchain data.
-const tokenFacts = mint => cached("facts:" + mint, 3_600_000, async () => {
-  const base = "/onchain/networks/solana/tokens/" + encodeURIComponent(mint);
-  const [info, pools] = await Promise.all([
-    cg(base + "/info").then(d => d.data?.attributes ?? null).catch(() => null),
-    cg(base + "/pools").then(d => Array.isArray(d.data) ? d.data.map(p => p?.attributes) : null).catch(() => null)]);
-  if (!info && !pools) throw Error("Token facts unavailable.");
-  return factLines(info, pools);
-});
+// Only a complete answer is kept for an hour. A partial one says what is missing and is read again next time.
+async function tokenFacts(mint) {
+  const key = "facts:" + mint, missing = text => ({level: "info", text});
+  const f = await cached(key, 3_600_000, async () => {
+    const base = "/onchain/networks/solana/tokens/" + encodeURIComponent(mint);
+    const [info, pools] = await Promise.all([
+      cg(base + "/info").then(d => d.data?.attributes ?? null).catch(() => null),
+      cg(base + "/pools").then(d => Array.isArray(d.data) ? d.data.map(p => p?.attributes) : null).catch(() => null)]);
+    return {info: !!info, pools: !!pools, lines: factLines(info, pools)};
+  });
+  if (f.info && f.pools) return f.lines;
+  store.forget(key);
+  if (!f.info && !f.pools) return [missing("Token facts are unavailable right now.")];
+  return [...f.lines, missing(f.info ? "Pool data is unavailable right now." : "Holder and authority data is unavailable right now.")];
+}
 
 const markets = () => cached("markets", 60_000, () => phx("/v1/view/exchange/markets"));
 const marks = () => cached("marks", 60_000, async () => new Map(((await phx("/v1/markets/stats/latest")).markets || []).map(m => [m.symbol, m.mark_price])));
 const book = sym => cached("book:" + sym, 45_000, () => phx("/v1/view/orderbook/" + encodeURIComponent(sym)));
-const funding = (sym, end) => cached("funding:" + sym + ":" + end, 600_000, async () =>
+// Funding is hourly and daily mark closes are final, so both are kept longer than a book. This keeps the
+// number of Phoenix requests low when several wallets share markets.
+const funding = (sym, end) => cached("funding:" + sym + ":" + end, 1_800_000, async () =>
   (await phx(`/v1/funding/${encodeURIComponent(sym)}/rates?startTime=${end - 2 * TEST * DAY}&endTime=${Date.now()}`)).rates || []);
 // Existing Phoenix positions and resting orders of the wallet (public, no key; trader account index 0).
 const traderState = owner => phx("/v1/trader/state/" + encodeURIComponent(owner));
-const candles = (sym, end) => cached("candles:" + sym + ":" + end, 600_000, () =>
+const candles = (sym, end) => cached("candles:" + sym + ":" + end, 21_600_000, () =>
   phx(`/v1/candles/${encodeURIComponent(sym)}?timeframe=1d&startTime=${end - (2 * TEST + 2) * DAY}`));
 
 // Phoenix mark closes on each held-out date. A candle opened at T closes at T + 1 day.
@@ -363,15 +381,15 @@ async function loadReport(owner, now) {
   for (const row of rows) (!row.coin || priced++ < MAX_ANALYZED ? analyzed : skipped).push(row);
   const ctx = {end, now, markets: list, marks: markMap, refs, refLast, refMarkets};
   const holdings = await pool(analyzed, 4, row => analyze(row, ctx).catch(e => ({...row, kind: "none", reason: "Cannot be assessed: " + e.message, flags: [], checks: []})));
-  for (const row of skipped) holdings.push({...row, usd: row.value, kind: "none", reason: `Not analyzed. Only the ${MAX_ANALYZED} largest priced holdings are scanned.`, flags: [], checks: []});
+  for (const row of skipped) holdings.push({...row, usd: row.value, kind: "none", skipped: true, reason: `Not analyzed. Only the ${MAX_ANALYZED} largest priced holdings are scanned.`, flags: [], checks: []});
   // Raw books for every market a hedge leg uses, so legs on the same market are priced as one order.
   const symbols = new Set(holdings.flatMap(h => ["direct", "proxy"].flatMap(k => [h[k]?.replay?.instrument, h[k]?.today?.instrument])).filter(Boolean));
   const books = {};
-  // Exit check, largest holdings first, while the books and positions load.
-  const quoted = holdings.filter(sellable).slice(0, MAX_QUOTES);
+  // Exit check, while the books and positions load. It never fails the report.
+  const targets = exitTargets(holdings, MAX_QUOTES, MAX_FACTS);
   const exits = Promise.all([
-    pool(quoted, 3, async h => { h.exit = await sellQuote(h); }),
-    pool(quoted.filter(h => noHedgeLeg(h) && h.mint !== SOL_MINT).slice(0, MAX_FACTS), 3, async h => { h.facts = await tokenFacts(h.mint).catch(() => null); })]);
+    pool(targets.quotes, 3, async h => { h.exit = await sellQuote(h); }),
+    pool(targets.facts, 3, async h => { h.facts = await tokenFacts(h.mint); })]).catch(() => {});
   await Promise.all([...symbols].map(async sym => {
     const m = list.find(x => x.symbol === sym), b = await book(sym).catch(() => null);
     if (m && Array.isArray(b?.bids) && Array.isArray(b?.asks))
@@ -382,7 +400,11 @@ async function loadReport(owner, now) {
   const phoenix = owner
     ? await state.then(r => { if (r.e) return failed(r.e); try { return phoenixPositions(r.s, list, owner); } catch (e) { return failed(e); } })
     : {ok: true, status: "example", positions: {}, orders: {}};
-  await exits;
+  // The exit check is information: it gets a deadline, and a quote that is not back by then shows as unavailable.
+  let timer;
+  await Promise.race([exits, new Promise(r => { timer = setTimeout(r, EXIT_DEADLINE); })]);
+  clearTimeout(timer);
+  for (const h of targets.quotes) h.exit ??= {status: "unavailable"};
   const sol = refs.SOL ? refs.SOL.slice(-TEST - 1) : [];
   let event = null;
   for (let i = 1; i < sol.length; i++) {
@@ -394,7 +416,8 @@ async function loadReport(owner, now) {
     count, returned: rows.length, totalUsd, analyzed: analyzed.length, maxAnalyzed: MAX_ANALYZED, event, holdings, books, phoenix};
 }
 // Whether a report for this wallet (or the example) is in the cache, so serving it costs no upstream call.
-export const reportCached = owner => cache.get("report:" + (owner || "example"))?.until > Date.now();
+// A report that is still loading also counts: a second request for it shares the same load.
+export const reportCached = owner => store.has("report:" + (owner || "example"));
 // A counter that allows `limit` calls per minute. Used by the server for reports that are not cached.
 export function minuteBudget(limit, clock = Date.now) {
   let left = limit, since = clock();

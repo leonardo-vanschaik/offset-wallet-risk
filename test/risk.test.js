@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {bookSteps, classify, closeGap, DAY, daily, dailyFunding, decide, earningsInside, exitCost, exitShort, exitText, exitValue, factLines, fillableCoverage, FIT, fit, fitEndQuality, forwardCost, heldOut, holdingCounts, holdingName, impact, legCost, lotCoverage, multiplier, phoenixPositions,
-  noHedgeLeg, priceOrder, proposal, proxyProblem, PUBLISH_LAG, quality, rawAmount, sellable, readSettings, replay, reportEnd, residual, roundLots, routeOf, RULES, settingsSearch, settledEnd, SOL_MINT, split, STEPS, stockRoute, stockTicker, stockTracks, strategies, TEST, THRESHOLDS, trackingShare, walkForward} from "../risk.js";
+import {bookSteps, classify, closeGap, DAY, daily, dailyFunding, decide, earningsInside, exitCost, exitRecord, exitShort, exitTargets, exitText, exitValue, factLines, fillableCoverage, FIT, fit, fitEndQuality, forwardCost, heldOut, holdingCounts, holdingName, impact, legCost, lotCoverage, multiplier, phoenixPositions,
+  noHedgeLeg, priceOrder, proposal, proxyProblem, PUBLISH_LAG, quality, rawAmount, readQuote, sellable, readSettings, replay, reportEnd, residual, roundLots, routeOf, RULES, settingsSearch, settledEnd, SOL_MINT, split, STEPS, stockRoute, stockTicker, stockTracks, strategies, TEST, THRESHOLDS, trackingShare, walkForward} from "../risk.js";
 
 const JUP_MINT = "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN";
 const market = (symbol, coin, extra = {}) => ({symbol, marketStatus: "active", baseLotsDecimals: 2, takerFee: 0.00035,
@@ -787,8 +787,8 @@ test("exit: raw token amount without float error", () => {
   assert.equal(rawAmount(2_000_000_000, 5, null), "200000000000000", "an example row is converted from units");
   assert.equal(rawAmount(0.1 + 0.2, 9, null), "300000000");
   assert.equal(rawAmount(60, 9, null), "60000000000");
-  assert.equal(rawAmount(1.5, 0, null), "1", "whole units only at zero decimals, rounded down");
-  assert.equal(rawAmount(123456789.123456789, 9, null).length, 18);
+  assert.equal(rawAmount(1.5, 0, null), "1", "digits past the token's decimals are cut, not rounded");
+  assert.equal(rawAmount(123456789.123456789, 9, null), "123456789123457000", "a float carries 15 significant digits");
   assert.equal(rawAmount(0.00000012, 9, null), "120", "a small balance prints in exponent form");
   assert.equal(rawAmount(0.0000001, 6, null), null, "less than one raw unit");
   assert.equal(rawAmount(0, 6, "0"), null);
@@ -851,10 +851,15 @@ test("exit: which holdings get a sell quote and token facts", () => {
 
 test("exit: the sell line states proceeds, the gap to the CoinGecko value, time and route", () => {
   const ok = {status: "ok", ...exitCost(1000, 950), impact: 0.0312, route: ["Raydium", "Whirlpool"], at: "2026-12-13T00:41:07.123Z"};
-  assert.equal(exitText(ok), "Sell all now: receive $950 USDC. That is $50.00 (5.0%) less than its $1,000 value at the CoinGecko price. Jupiter quote at 2026-12-13 00:41 UTC, price impact 3.1%, route Raydium, Whirlpool.");
+  assert.equal(exitText(ok), "Sell all now: receive $950.00 USDC. That is $50.00 (5.0%) less than its $1,000.00 value at the CoinGecko price. Jupiter quote at 2026-12-13 00:41 UTC, price impact 3.1%, route Raydium, Whirlpool.");
+  // The three dollar figures of one line use one precision, so they add up as printed.
+  const cents = exitText({status: "ok", ...exitCost(3443, 3441.13), impact: NaN, route: [], at: ""});
+  assert.match(cents, /receive \$3,441\.13 USDC\. That is \$1\.87 \(0\.05%\) less than its \$3,443\.00 value/);
+  const big = exitText({status: "ok", ...exitCost(319157, 311157), impact: NaN, route: [], at: ""});
+  assert.match(big, /receive \$311,157 USDC\. That is \$8,000 \(2\.5%\) less than its \$319,157 value/);
   assert.equal(exitShort(ok), "selling it all now costs $50.00 (5.0% of its value)");
   const better = {status: "ok", ...exitCost(1000, 1002), impact: 0.0001, route: [], at: "2026-12-13T00:41:07Z"};
-  assert.match(exitText(better), /That is \$2\.00 \(0\.20%\) more than its \$1,000 value/);
+  assert.match(exitText(better), /That is \$2\.00 \(0\.20%\) more than its \$1,000\.00 value/);
   assert.match(exitText(better), /price impact 0\.01%\.$/);
   assert.equal(exitShort(better), "selling it all now returns $2.00 (0.20%) more than its value");
   const blind = {status: "ok", ...exitCost(null, 3.12), impact: NaN, route: ["Pump.fun"], at: "2026-12-13T00:41:07Z"};
@@ -864,9 +869,73 @@ test("exit: the sell line states proceeds, the gap to the CoinGecko value, time 
   const part = {status: "partial", part: 0.27, ...exitCost(155232, 147063), impact: NaN, route: [], at: "2026-12-13T00:41:07Z"};
   assert.equal(exitText(part), "Sell all now: Jupiter cannot route the full amount. Its largest route sells 27% of the holding for $147,063 USDC. That is $8,169 (5.3%) less than the $155,232 value of that part at the CoinGecko price. Jupiter quote at 2026-12-13 00:41 UTC.");
   assert.equal(exitShort(part), "Jupiter can sell only 27% of it now");
+  assert.equal(exitShort({...part, part: 0.996}), "Jupiter can sell only more than 99% of it now");
+  assert.match(exitText({...part, part: 0.004}), /sells less than 1% of the holding/);
   assert.equal(exitText({status: "none"}), "Sell all now: Jupiter finds no sell route for this token. A reported value or pool reserve cannot be realized there.");
   assert.equal(exitShort({status: "none"}), "Jupiter finds no sell route");
   assert.equal(exitText({status: "unavailable"}), "Sell all now: quote unavailable.");
   assert.equal(exitShort({status: "unavailable"}), "");
   assert.equal(exitText(undefined), ""); assert.equal(exitShort(undefined), "");
+});
+
+const USDC = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+test("exit: a Jupiter answer becomes a quote record, a partial route, no route, or unavailable", () => {
+  const at = "2026-12-13T00:41:07.000Z";
+  // A full route, as Jupiter returned it for 10,000 WIF on 13 Dec 2026 (USDC has 6 decimals, impact is a fraction).
+  const body = {inAmount: "10000000000", outputMint: USDC, outAmount: "1120036326", priceImpactPct: "0.0046068445997119992476221279",
+    routePlan: [{swapInfo: {label: "Raydium"}}, {swapInfo: {label: "Whirlpool"}}, {swapInfo: {label: "Raydium"}}, {swapInfo: {label: "x".repeat(80)}}, {}]};
+  const ok = readQuote(200, body, "10000000000", at);
+  assert.deepEqual(ok, {status: "ok", out: 1120.036326, impact: 0.0046068445997119992, route: ["Raydium", "Whirlpool", "x".repeat(30)], at});
+  // A quote for another amount or another output token is not shown.
+  assert.deepEqual(readQuote(200, body, "10000000001", at), {status: "unavailable"});
+  assert.deepEqual(readQuote(200, {...body, outputMint: "Other"}, "10000000000", at), {status: "unavailable"});
+  assert.deepEqual(readQuote(200, {...body, outAmount: "abc"}, "10000000000", at), {status: "unavailable"});
+  assert.deepEqual(readQuote(200, null, "10000000000", at), {status: "unavailable"});
+  // The balance is too large for any route: Jupiter names the part it can sell (GOOGLx on 13 Dec 2026).
+  const partial = readQuote(400, {errorCode: "ROUTE_PLAN_DOES_NOT_CONSUME_ALL_THE_AMOUNT", meta: {partialInAmount: "57386711327", partialOutAmount: "147063029760"}}, "212543375288", at);
+  assert.equal(partial.status, "partial"); assert.ok(Math.abs(partial.part - 0.27) < 0.0001); assert.equal(partial.out, 147063.02976);
+  assert.deepEqual(readQuote(400, {errorCode: "ROUTE_PLAN_DOES_NOT_CONSUME_ALL_THE_AMOUNT"}, "5", at), {status: "none"}, "no usable part");
+  assert.deepEqual(readQuote(400, {errorCode: "TOKEN_NOT_TRADABLE"}, "5", at), {status: "none"});
+  assert.deepEqual(readQuote(400, {errorCode: "COULD_NOT_FIND_ANY_ROUTE"}, "5", at), {status: "none"});
+  assert.deepEqual(readQuote(400, {errorCode: "SOMETHING_NEW"}, "5", at), {status: "unavailable"});
+  assert.deepEqual(readQuote(429, null, "5", at), {status: "unavailable"});
+  assert.deepEqual(readQuote(500, null, "5", at), {status: "unavailable"});
+});
+
+test("exit: the record compares proceeds with the counted value, and a partial route with that part of it", () => {
+  const q = {status: "ok", out: 950, impact: 0.01, route: [], at: ""};
+  assert.deepEqual(exitRecord({usd: 1000, value: 5000}, q), {...q, out: 950, value: 1000, cost: 50, share: 0.05});
+  assert.equal(exitRecord({usd: NaN, value: 5000}, q).cost, null, "a reported value that is not counted is no reference");
+  const part = exitRecord({usd: 1000}, {status: "partial", part: 0.25, out: 240, impact: NaN, route: [], at: ""});
+  assert.equal(part.value, 250); assert.equal(part.cost, 10); assert.equal(part.share, 0.04);
+  assert.deepEqual(exitRecord({usd: 1000}, {status: "none"}), {status: "none"});
+});
+
+test("exit: quotes go to the largest counted holdings first; facts only to analyzed holdings with no hedge leg", () => {
+  const rows = [
+    {symbol: "FAKE1", kind: "none", units: 1, usd: NaN, value: 9e9},                       // inflated reported value, not counted
+    {symbol: "BIG", kind: "direct", units: 1, usd: 500, direct: {today: {unverified: false}}},
+    {symbol: "CASH", kind: "cash", units: 1, usd: 900},
+    {symbol: "SMALL", kind: "proxy", units: 1, usd: 20, proxy: {}},
+    {symbol: "DUST", kind: "none", units: 1, usd: 0.2, value: 0.2},
+    {symbol: "NOHEDGE", kind: "none", units: 1, usd: 50},
+    {symbol: "SKIPPED", kind: "none", units: 1, usd: 40, skipped: true},
+    {symbol: "SOL", kind: "none", units: 1, usd: 30, mint: SOL_MINT}
+  ];
+  const t = exitTargets(rows, 20, 8);
+  assert.deepEqual(t.quotes.map(h => h.symbol), ["BIG", "NOHEDGE", "SKIPPED", "SOL", "SMALL", "FAKE1"]);
+  assert.deepEqual(t.facts.map(h => h.symbol), ["NOHEDGE", "FAKE1"], "not a skipped row, not native SOL, not a hedged holding");
+  assert.deepEqual(exitTargets(rows, 2, 1).quotes.map(h => h.symbol), ["BIG", "NOHEDGE"]);
+  assert.deepEqual(exitTargets(rows, 2, 1).facts.map(h => h.symbol), ["NOHEDGE"]);
+  assert.equal(noHedgeLeg({kind: "none", skipped: true}), false, "a row that was not analyzed is not labeled as having no hedge");
+});
+
+test("exit: the sell quote and the token facts change no decision and no order", () => {
+  const plain = holding({kind: "proxy"}), marked = holding({kind: "proxy"});
+  marked.exit = {status: "ok", ...exitCost(1000, 400), impact: 0.6, route: ["X"], at: ""};
+  marked.facts = [{level: "warn", text: "Mint authority is live: the supply can grow."}];
+  const ph = {ok: true, status: "example", positions: {}, orders: {}};
+  for (const mode of ["today", "replay"]) assert.deepEqual(decide(marked, 1, RULES, mode), decide(plain, 1, RULES, mode));
+  assert.equal(JSON.stringify(proposal([marked], 1, RULES, BOOKS, ph)), JSON.stringify(proposal([plain], 1, RULES, BOOKS, ph)));
+  assert.equal(JSON.stringify(strategies([marked], 1, RULES, BOOKS)), JSON.stringify(strategies([plain], 1, RULES, BOOKS)));
 });
