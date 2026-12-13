@@ -40,7 +40,7 @@ button.ghost{background:none;border:1px solid var(--line);color:var(--text);padd
 .badge.k-proxy::before{content:"\2248  "}
 .badge.k-none{border-color:var(--bad);color:var(--bad)}
 .badge.k-none::before{content:"!  "}
-.badge.k-cash{border-color:var(--soft);color:var(--soft)}
+.badge.k-cash,.badge.k-info{border-color:var(--soft);color:var(--soft)}
 .badge.k-skip{border-style:dotted;border-color:var(--soft);color:var(--soft)}
 .timeline{display:flex;gap:3px;margin:4px 0 8px;font-size:12px}
 .seg{border-radius:6px;padding:6px 10px;display:flex;flex-direction:column;gap:2px;min-width:0}

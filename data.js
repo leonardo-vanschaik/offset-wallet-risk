@@ -1,6 +1,6 @@
 import {readFile} from "node:fs/promises";
-import {split, bookSteps, classify, closeGap, proxyProblem, roundLots, RULES, STABLE, DAY, dailyFunding, daily, FIT, fit, HISTORY, phoenixPositions, pickProxy, quality, REF_COINS, REFS,
-  replay, reportEnd, settledEnd, SOL_MINT, TEST, walkForward, WSOL_MINT} from "./risk.js";
+import {split, bookSteps, classify, closeGap, earningsInside, proxyProblem, roundLots, RULES, STABLE, DAY, dailyFunding, daily, FIT, fit, HISTORY, phoenixPositions, pickProxy, quality, REF_COINS, REFS,
+  replay, reportEnd, settledEnd, SOL_MINT, stockRoute, stockTicker, TEST, walkForward, WSOL_MINT} from "./risk.js";
 
 // Illustrative quantities only. Every row is identified by mint, like a wallet row.
 export const EXAMPLE = [
@@ -107,6 +107,30 @@ async function chart(id, end) {
   return {prices: daily(d.prices, end, HISTORY), volumes: daily(d.total_volumes, end, HISTORY, false), last: Number.isFinite(last?.[1]) ? last[1] : NaN,
     gap: closeGap(d.prices, end)};
 }
+// CoinGecko's real-world asset records. /rwas/list names each stock, ETF and commodity; the tickers of
+// one record carry the coin ID of every issuer's token for it (xStocks, Ondo, bStocks and others).
+const rwaList = () => cached("rwa:list", 86_400_000, () => cg("/rwas/list"));
+const rwaCoins = id => cached("rwa:coins:" + id, 86_400_000, async () => {
+  const ids = new Set();
+  for (let page = 1; page <= 5; page++) {
+    const tickers = (await cg(`/rwas/${encodeURIComponent(id)}/tickers?page=${page}`)).tickers || [];
+    for (const t of tickers) if (t.coin_id) ids.add(t.coin_id);
+    if (tickers.length < 100) break;
+  }
+  return ids;
+});
+// The Phoenix stock perp for a token's ticker, and whether CoinGecko lists the token's coin ID under a
+// stock or ETF with that ticker. listed is null when the record cannot be read (the route stays unverified).
+async function stockLink(row, list) {
+  const market = stockTicker(row.symbol, list);
+  if (!market) return {market: null, listed: null};
+  try {
+    const ticker = String(market.symbol).toUpperCase();
+    const records = (await rwaList()).filter(r => String(r.symbol).toUpperCase() === ticker && (r.asset_type === "stock" || r.asset_type === "etf"));
+    for (const r of records) if ((await rwaCoins(r.id)).has(row.coin)) return {market, listed: true, rwa: {id: r.id, name: r.name}};
+    return {market, listed: false};
+  } catch { return {market, listed: null}; }
+}
 const markets = () => cached("markets", 60_000, () => phx("/v1/view/exchange/markets"));
 const marks = () => cached("marks", 60_000, async () => new Map(((await phx("/v1/markets/stats/latest")).markets || []).map(m => [m.symbol, m.mark_price])));
 const book = sym => cached("book:" + sym, 30_000, () => phx("/v1/view/orderbook/" + encodeURIComponent(sym)));
@@ -149,7 +173,10 @@ async function analyze(row, ctx) {
   if (coin && !STABLE.has(coin)) series = await chart(coin, ctx.end).catch(e => { h.flags.push({level: "block", text: "Price history unavailable: " + e.message}); return null; });
   const price = Number.isFinite(series?.last) ? series.last : row.price;
   h.price = price; h.usd = Number.isFinite(price) ? row.units * price : NaN;
-  const c = classify(row, {markets: ctx.markets, marks: ctx.marks, info, price});
+  // Only a coin without its own Phoenix market can be a tokenized stock.
+  const stock = coin && !native && !STABLE.has(coin) && !ctx.markets.some(m => m.metadata?.coinGeckoId === coin)
+    ? await stockLink({...row, coin}, ctx.markets) : {market: null, listed: null};
+  const c = classify(row, {markets: ctx.markets, marks: ctx.marks, info, price, stock});
   Object.assign(h, {kind: c.kind, reason: c.reason, checks: c.checks});
   h.flags.push(...c.flags);
   if (c.kind === "none" && !coin) {
@@ -175,9 +202,19 @@ async function analyze(row, ctx) {
 
   if (c.kind === "direct" || c.kind === "stock") {
     // qty is rounded down to whole lots. full keeps the unrounded size, so the share lost to rounding shows as risk left.
-    const m = c.market, qty = m.contracts, full = row.units / m.multiplier, unverified = c.kind === "stock";
+    const m = c.market, qty = m.contracts, full = row.units / m.multiplier;
     const todayMark = ctx.marks.get(m.symbol);
     const x = await hedgeInputs(m.symbol, ctx.end, qty, qty);
+    // A tokenized stock becomes a direct route only when CoinGecko lists it under the stock and its price
+    // tracked the Phoenix mark on every held-out day. Otherwise it stays unverified and is never chosen.
+    let unverified = false;
+    if (c.kind === "stock") {
+      const route = stockRoute(c, spot, x.marks);
+      h.checks.push(route.check); h.reason = route.reason; unverified = !route.verified;
+      if (route.verified) { h.kind = "direct"; h.stock = route.stock; }
+      const earnings = earningsInside(ctx.markets.find(k => k.symbol === m.symbol), ctx.now);
+      if (earnings) h.flags.push({level: "warn", text: `${m.symbol} reports earnings on ${earnings}, inside the next ${TEST} days. The price can gap.`});
+    }
     const hedgePx = x.marks || spot.map(v => v * m.multiplier);
     if (!x.marks) h.flags.push({level: "warn", text: `Phoenix ${m.symbol} daily marks missing in the test window. Hedge leg uses CoinGecko spot, so basis is not measured.`});
     const r = replay(spot, hedgePx, row.units, qty);
@@ -250,7 +287,7 @@ async function loadReport(owner, now) {
   let priced = 0;
   const analyzed = [], skipped = [];
   for (const row of rows) (!row.coin || priced++ < MAX_ANALYZED ? analyzed : skipped).push(row);
-  const ctx = {end, markets: list, marks: markMap, refs, refLast, refMarkets};
+  const ctx = {end, now, markets: list, marks: markMap, refs, refLast, refMarkets};
   const holdings = await pool(analyzed, 4, row => analyze(row, ctx).catch(e => ({...row, kind: "none", reason: "Cannot be assessed: " + e.message, flags: [], checks: []})));
   for (const row of skipped) holdings.push({...row, usd: row.value, kind: "none", reason: `Not analyzed. Only the ${MAX_ANALYZED} largest priced holdings are scanned.`, flags: [], checks: []});
   // Raw books for every market a hedge leg uses, so legs on the same market are priced as one order.

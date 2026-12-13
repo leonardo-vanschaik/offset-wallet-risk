@@ -104,6 +104,7 @@ function row(h) {
   const val = node("div", Number.isFinite(h.usd) ? money(h.usd) : "No reliable value", "value");
   const badges = node("div", null, "badges");
   badges.append(node("span", CLASSES[k].tag, "badge k-" + k));
+  if (h.stock) badges.append(node("span", "Stock perp", "badge k-info"));
   // The hedge chosen at the current settings, which can differ from the route class (see render()).
   if (h.path) { const b = node("span", "", "badge route"); b.dataset.route = report.holdings.indexOf(h); badges.append(b); }
   top.append(name, badges, val);
@@ -283,7 +284,7 @@ function compare(h, c, rules) {
     body.append(tr);
   };
   line("Hedge today", "None", k => {
-    const l = legs[k].today; const extra = k === "proxy" ? " (beta " + l.beta.toFixed(2) + ", R² " + l.r2.toFixed(2) + ")" : l.unverified ? " (ratio unverified)" : "";
+    const l = legs[k].today; const extra = k === "proxy" ? " (beta " + l.beta.toFixed(2) + ", R² " + l.r2.toFixed(2) + ")" : l.unverified ? " (not verified)" : "";
     const cut = rounded(c * lotCoverage(l), lotCoverage(l));
     return "Short " + qty(l.qty * c) + " " + l.instrument + extra + (cut ? ", " + cut : "");
   });

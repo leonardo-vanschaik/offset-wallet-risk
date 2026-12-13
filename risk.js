@@ -179,10 +179,61 @@ export function multiplier(market) {
   return {value: bySymbol, agrees: byText === null || byText === bySymbol, stated: byText};
 }
 
+// Phoenix stock perp for a tokenized stock symbol: the longest equities market symbol that prefixes the
+// token symbol, followed by an issuer suffix of one to three characters (GOOGLx, TSLAon). null if none.
+// The symbol only proposes a ticker. CoinGecko's RWA record must confirm it (see classify).
+export function stockTicker(symbol, markets) {
+  const s = String(symbol || "").toUpperCase();
+  let best = null;
+  for (const m of markets || []) {
+    if (m.metadata?.assetClass !== "equities") continue;
+    const t = String(m.symbol).toUpperCase(), extra = s.length - t.length;
+    if (extra >= 1 && extra <= 3 && s.startsWith(t) && (!best || t.length > best.symbol.length)) best = m;
+  }
+  return best;
+}
+
+// Did the Phoenix mark stay within `tol` of the token price on every held-out day? token and marks are
+// daily closes on the same dates (CoinGecko and Phoenix). Missing or misaligned marks fail.
+export function stockTracks(token, marks, tol = RULES.priceTolerance) {
+  if (!Array.isArray(token) || !Array.isArray(marks) || !token.length || token.length !== marks.length) return {ok: false, maxGap: null};
+  let maxGap = 0;
+  for (let i = 0; i < token.length; i++) {
+    const gap = Math.abs(marks[i] / token[i] - 1);
+    if (!Number.isFinite(gap)) return {ok: false, maxGap: null};
+    maxGap = Math.max(maxGap, gap);
+  }
+  return {ok: maxGap <= tol, maxGap};
+}
+
+// Final state of a tokenized stock route. c is the classify result of kind "stock"; token and marks are
+// the held-out daily closes. Verified means: CoinGecko's RWA record lists the token under the stock, and
+// the token price tracked the Phoenix mark on every held-out day. One token is then hedged as one share.
+export function stockRoute(c, token, marks, rules = RULES) {
+  const t = stockTracks(token, marks, rules.priceTolerance), sym = c.market.symbol, pc = x => (x * 100).toFixed(2) + "%";
+  const check = {label: "Token price tracked the Phoenix mark on every held-out day", ok: t.ok,
+    detail: t.maxGap === null ? `Phoenix ${sym} daily marks missing in the test window` : `Largest gap ${pc(t.maxGap)} over ${token.length} daily closes (limit ${pc(rules.priceTolerance)})`};
+  if (c.listed && t.ok)
+    return {verified: true, check, stock: {ticker: sym, rwa: c.rwa, maxGap: t.maxGap},
+      reason: `Verified Phoenix ${sym} stock perp. CoinGecko lists this token under ${c.rwa.name}, and its price stayed within ${pc(t.maxGap)} of the Phoenix mark over the held-out days. One token is hedged as one share.`};
+  const why = !c.listed ? "CoinGecko's RWA record for this stock could not be read" : t.maxGap === null ? `Phoenix ${sym} daily marks are missing in the test window`
+    : `the token price moved ${pc(t.maxGap)} away from the Phoenix mark on a held-out day`;
+  return {verified: false, check, stock: null, reason: `Phoenix lists a ${sym} stock perp and its price matches today, but the route is not verified: ${why}. Not used as a direct hedge.`};
+}
+
+// The first earnings date of a Phoenix stock market inside the next `days` days, as YYYY-MM-DD, or null.
+export function earningsInside(market, now, days = TEST) {
+  const today = new Date(now).toISOString().slice(0, 10), last = new Date(now + days * DAY).toISOString().slice(0, 10);
+  const dates = (market?.metadata?.earningsDatesV2 || []).map(e => e?.date).filter(d => typeof d === "string" && d >= today && d <= last).sort();
+  return dates[0] || null;
+}
+
 // Classify one holding. ctx: markets (Phoenix list), marks (symbol to mark price),
-// info (CoinGecko Solana platform {mint, decimals} or null), price (CoinGecko USD).
-// Kinds: direct (verified one-to-one contract), stock (same-ticker stock perp, ratio unverified),
-// proxy (SOL or BTC beta hedge only), cash (verified stablecoin), none (cannot be assessed).
+// info (CoinGecko Solana platform {mint, decimals} or null), price (CoinGecko USD),
+// stock ({market, listed, rwa}: the Phoenix stock perp for the token's ticker and whether CoinGecko's RWA
+// record lists the token under that stock; listed is null when the record could not be read).
+// Kinds: direct (verified one-to-one contract), stock (stock perp for a tokenized stock; verified later
+// by stockRoute), proxy (SOL or BTC beta hedge only), cash (verified stablecoin), none (cannot be assessed).
 export function classify(row, ctx) {
   const checks = [], flags = [];
   const check = (label, ok, detail) => { checks.push({label, ok: !!ok, detail}); return !!ok; };
@@ -217,17 +268,20 @@ export function classify(row, ctx) {
   const tooSmall = lot => `Too small to hedge directly: below one Phoenix lot (${lot}).`;
   const hits = (ctx.markets || []).filter(m => m.metadata?.coinGeckoId === coin);
   if (!hits.length) {
-    // xStocks: the token symbol is the Phoenix stock perp symbol plus "x". The perp tracks one share.
-    const stock = (ctx.markets || []).find(m => m.metadata?.assetClass === "equities" && m.symbol + "x" === row.symbol);
-    if (!stock) return {kind: "proxy", coin, checks, flags, reason: "No Phoenix market for this asset. Only a SOL or BTC proxy can be modeled."};
-    let ok = check("Same-ticker Phoenix stock perp", true, `${stock.symbol} tracks one share`);
+    // Tokenized stocks (xStocks and other issuers). The symbol proposes a Phoenix stock perp; CoinGecko's
+    // RWA record must list the token under that stock. A token it does not list is not a stock token.
+    const st = ctx.stock ?? {market: stockTicker(row.symbol, ctx.markets), listed: null};
+    const stock = st.market;
+    if (!stock || st.listed === false) return {kind: "proxy", coin, checks, flags, reason: "No Phoenix market for this asset. Only a SOL or BTC proxy can be modeled."};
+    let ok = check("Phoenix stock perp for this ticker", true, `${stock.symbol} tracks one share`);
     ok = check("Market status active", stock.marketStatus === "active", stock.marketStatus) && ok;
     ok = priceCheck(stock.symbol, 1) && ok;
-    check("Token to share ratio verified onchain", false, "Not read. A tokenized stock can carry a share multiplier.");
+    const listed = check("CoinGecko lists this token under the stock", st.listed === true,
+      st.listed === true ? `${st.rwa.name} (CoinGecko RWA record "${st.rwa.id}")` : "The CoinGecko RWA record could not be read");
     const lot = 10 ** -(stock.baseLotsDecimals ?? 0), contracts = roundLots(row.units, lot);
     ok = check("Position is at least one Phoenix lot", contracts > 0, `1 lot = ${lot} ${stock.symbol}`) && ok;
-    if (ok) return {kind: "stock", coin, checks, flags, market: marketOf(stock, 1, contracts, lot),
-      reason: `Phoenix ${stock.symbol} perp tracks one share and its price matches today, but the token to share ratio is not verified onchain. Needs verification before use as a direct hedge.`};
+    if (ok) return {kind: "stock", coin, checks, flags, market: marketOf(stock, 1, contracts, lot), listed, rwa: st.rwa || null,
+      reason: `Phoenix ${stock.symbol} perp tracks one share and its price matches today. Needs verification before use as a direct hedge.`};
     return {kind: "proxy", coin, checks, flags, reason: contracts > 0
       ? `Phoenix lists a ${stock.symbol} stock perp, but its checks failed. Only a SOL or BTC proxy is modeled.` : tooSmall(lot)};
   }
@@ -413,7 +467,7 @@ export function decide(h, c, rules = RULES, at = "today") {
     const leg = h[kind]?.[at];
     if (!leg) continue;
     const why = [];
-    if (leg.unverified) why.push("the token to share ratio is not verified");
+    if (leg.unverified) why.push("the stock route is not verified");
     if (kind === "proxy") {
       if (!qualifies(leg, rules)) why.push(`weak fit with ${leg.ref} (beta ${leg.beta.toFixed(2)}, R² ${leg.r2.toFixed(2)})`);
       // Too few walk-forward windows is not evidence that the proxy works.

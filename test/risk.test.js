@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {bookSteps, classify, closeGap, DAY, daily, dailyFunding, decide, fillableCoverage, FIT, fit, fitEndQuality, forwardCost, heldOut, holdingCounts, holdingName, impact, legCost, lotCoverage, multiplier, phoenixPositions,
-  priceOrder, proposal, proxyProblem, PUBLISH_LAG, quality, readSettings, replay, reportEnd, residual, roundLots, routeOf, RULES, settingsSearch, settledEnd, SOL_MINT, split, STEPS, strategies, TEST, THRESHOLDS, walkForward} from "../risk.js";
+import {bookSteps, classify, closeGap, DAY, daily, dailyFunding, decide, earningsInside, fillableCoverage, FIT, fit, fitEndQuality, forwardCost, heldOut, holdingCounts, holdingName, impact, legCost, lotCoverage, multiplier, phoenixPositions,
+  priceOrder, proposal, proxyProblem, PUBLISH_LAG, quality, readSettings, replay, reportEnd, residual, roundLots, routeOf, RULES, settingsSearch, settledEnd, SOL_MINT, split, STEPS, stockRoute, stockTicker, stockTracks, strategies, TEST, THRESHOLDS, walkForward} from "../risk.js";
 
 const JUP_MINT = "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN";
 const market = (symbol, coin, extra = {}) => ({symbol, marketStatus: "active", baseLotsDecimals: 2, takerFee: 0.00035,
@@ -55,7 +55,7 @@ test("classification: unknown, imitation, stablecoin and tokenized stock rows", 
   assert.equal(classify({symbol: "USDC", mint: usdc, coin: "usd-coin", units: 5, decimals: 6}, {markets, info: {mint: usdc, decimals: 6}}).kind, "cash");
   assert.equal(classify({symbol: "USDC", mint: "bad", coin: "usd-coin", units: 5, decimals: 6}, {markets, info: {mint: usdc, decimals: 6}}).kind, "none");
   const tsla = classify({symbol: "TSLAx", mint: "Xs", coin: "tesla-xstock", units: 2, decimals: 8}, {markets, marks, info: {mint: "Xs", decimals: 8}, price: 409});
-  assert.equal(tsla.kind, "stock"); assert.ok(tsla.checks.some(c => !c.ok && /share ratio/.test(c.label)));
+  assert.equal(tsla.kind, "stock"); assert.equal(tsla.listed, false); assert.ok(tsla.checks.some(c => !c.ok && /CoinGecko lists this token/.test(c.label)));
   assert.equal(classify({symbol: "TSLAx", mint: "Xs", coin: "tesla-xstock", units: 2, decimals: 8}, {markets, marks, info: {mint: "Xs", decimals: 8}, price: 300}).kind, "proxy");
   assert.equal(roundLots(10.290000000000001, 0.01), 10.29); assert.equal(roundLots(0.004, 0.01), 0);
 });
@@ -638,4 +638,77 @@ test("report date: a coin without the latest daily price says why", () => {
   assert.match(closeGap(series(D12 - 9 * DAY, 30), D13), /stop on 2026-12-03/);
   assert.match(closeGap([], D13), /no daily prices/);
   assert.equal(closeGap(series(D13, 30), D12), null, "a later point does not hide the date in use");
+});
+
+// Tokenized stocks. Phoenix lists GOOGL, TSLA and other equities; CoinGecko's RWA record names the tokens of each stock.
+const equity = (symbol, extra = {}) => market(symbol, null, {baseLotsDecimals: 3, metadata: {coinGeckoId: null, assetClass: "equities", ...extra}});
+const tslaRow = {symbol: "TSLAx", mint: "Xs", coin: "tesla-xstock", units: 2, decimals: 8};
+const tslaCtx = {markets, marks, info: {mint: "Xs", decimals: 8}, price: 409};
+const TESLA = {id: "tesla", name: "Tesla"};
+
+test("stock ticker: the longest Phoenix equities symbol that prefixes the token symbol, with a short issuer suffix", () => {
+  const list = [SOL, equity("GOOG"), equity("GOOGL"), equity("TSLA")];
+  assert.equal(stockTicker("GOOGLx", list).symbol, "GOOGL");
+  assert.equal(stockTicker("GOOGx", list).symbol, "GOOG");
+  assert.equal(stockTicker("TSLAon", list).symbol, "TSLA");
+  assert.equal(stockTicker("tslax", list).symbol, "TSLA");
+  assert.equal(stockTicker("TSLA", list), null, "no issuer suffix");
+  assert.equal(stockTicker("TSLAxxxx", list), null, "suffix longer than three characters");
+  assert.equal(stockTicker("SOLx", list), null, "a crypto market is not a stock ticker");
+  assert.equal(stockTicker("", list), null);
+});
+
+test("stock classification: the CoinGecko RWA record decides whether a token belongs to the stock", () => {
+  const yes = classify(tslaRow, {...tslaCtx, stock: {market: TSLA, listed: true, rwa: TESLA}});
+  assert.equal(yes.kind, "stock"); assert.equal(yes.listed, true); assert.ok(yes.checks.every(c => c.ok));
+  assert.equal(yes.market.symbol, "TSLA"); assert.equal(yes.market.contracts, 2); assert.deepEqual(yes.rwa, TESLA);
+  assert.ok(yes.checks.some(c => /Tesla/.test(c.detail) && /CoinGecko lists this token/.test(c.label)));
+  // CoinGecko does not list the coin under that stock: not a stock token, only a proxy is modeled.
+  const no = classify({...tslaRow, symbol: "TSLAI", coin: "tesla-ai-meme"}, {...tslaCtx, stock: {market: TSLA, listed: false}});
+  assert.equal(no.kind, "proxy"); assert.match(no.reason, /No Phoenix market/);
+  // The RWA record could not be read: the route stays unverified.
+  const unread = classify(tslaRow, {...tslaCtx, stock: {market: TSLA, listed: null}});
+  assert.equal(unread.kind, "stock"); assert.equal(unread.listed, false);
+  assert.ok(unread.checks.some(c => !c.ok && /could not be read/.test(c.detail)));
+  // A listed token whose price is far from the Phoenix mark is not hedged directly.
+  assert.equal(classify(tslaRow, {...tslaCtx, price: 300, stock: {market: TSLA, listed: true, rwa: TESLA}}).kind, "proxy");
+});
+
+test("stock tracking: the Phoenix mark stays within the price tolerance of the token on every held-out day", () => {
+  const token = Array.from({length: TEST + 1}, (_, i) => 400 + i);
+  const good = stockTracks(token, token.map(p => p * 1.003));
+  assert.equal(good.ok, true); assert.ok(Math.abs(good.maxGap - 0.003) < 1e-9);
+  const off = stockTracks(token, token.map((p, i) => i === 5 ? p * 1.06 : p));
+  assert.equal(off.ok, false); assert.ok(Math.abs(off.maxGap - 0.06) < 1e-9);
+  assert.equal(stockTracks(token, null).ok, false, "missing marks");
+  assert.equal(stockTracks(token, token.slice(1)).ok, false, "different dates");
+  assert.equal(stockTracks(token, token.map((p, i) => i === 2 ? NaN : p)).ok, false);
+  assert.equal(THRESHOLDS.priceTolerance, 0.05, "the stock check reuses the frozen price tolerance");
+});
+
+test("stock route: verified only when CoinGecko lists the token and the price tracked the mark", () => {
+  const token = Array.from({length: TEST + 1}, () => 409), marksOk = token.map(p => p * 1.002);
+  const listed = classify(tslaRow, {...tslaCtx, stock: {market: TSLA, listed: true, rwa: TESLA}});
+  const ok = stockRoute(listed, token, marksOk);
+  assert.equal(ok.verified, true); assert.equal(ok.check.ok, true); assert.match(ok.check.detail, /0\.20%/);
+  assert.match(ok.reason, /Verified Phoenix TSLA stock perp/); assert.match(ok.reason, /Tesla/);
+  assert.deepEqual(ok.stock, {ticker: "TSLA", rwa: TESLA, maxGap: ok.stock.maxGap});
+  const drift = stockRoute(listed, token, token.map((p, i) => i === 3 ? p * 0.9 : p));
+  assert.equal(drift.verified, false); assert.equal(drift.check.ok, false); assert.match(drift.reason, /not verified/i); assert.match(drift.reason, /10\.00%/);
+  const noMarks = stockRoute(listed, token, null);
+  assert.equal(noMarks.verified, false); assert.match(noMarks.check.detail, /marks missing/i);
+  const unread = classify(tslaRow, {...tslaCtx, stock: {market: TSLA, listed: null}});
+  const u = stockRoute(unread, token, marksOk);
+  assert.equal(u.verified, false); assert.equal(u.check.ok, true); assert.match(u.reason, /RWA record/);
+});
+
+test("stock earnings: a date inside the hedge window is reported", () => {
+  const now = at("2026-12-13T00:30:00Z");
+  const m = equity("ORCL", {earningsDatesV2: [{date: "2026-09-10", time: "amc"}, {date: "2026-12-14", time: "amc"}, {date: "2027-03-10", time: null}]});
+  assert.equal(earningsInside(m, now), "2026-12-14");
+  assert.equal(earningsInside(equity("GOOGL", {earningsDatesV2: [{date: "2027-02-03", time: "amc"}]}), now), null);
+  assert.equal(earningsInside(equity("SPY", {earningsDatesV2: []}), now), null);
+  assert.equal(earningsInside(SOL, now), null);
+  assert.equal(earningsInside(equity("X", {earningsDatesV2: [{date: "2026-12-27"}]}), now), "2026-12-27", "day 14 is inside");
+  assert.equal(earningsInside(equity("X", {earningsDatesV2: [{date: "2026-12-28"}]}), now), null);
 });
