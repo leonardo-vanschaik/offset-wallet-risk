@@ -68,6 +68,29 @@ export function daily(points, end, need, positive = true) {
   return out.reverse();
 }
 
+// CoinGecko publishes each coin's 00:00 UTC daily price some time after midnight, and not at the same
+// moment for every coin (13 Dec 2026, 00:08 UTC: the point existed for an xStock, not yet for SOL, BTC
+// or WIF). A report therefore ends on the last UTC midnight that is at least PUBLISH_LAG old.
+export const PUBLISH_LAG = 75 * 60_000;
+export const reportEnd = (now, lag = PUBLISH_LAG) => Math.floor((now - lag) / DAY) * DAY;
+const hasClose = (points, t) => Array.isArray(points) && points.some(([x, v]) => x === t && Number.isFinite(v) && v > 0);
+// The report date a reference series supports: `end`, or the day before when the point at `end` is
+// still missing. null when both are missing (the provider is delayed by more than a day).
+export function settledEnd(points, end) {
+  return hasClose(points, end) ? end : hasClose(points, end - DAY) ? end - DAY : null;
+}
+// Why a coin has no daily price at `end`, as a sentence. null when the price is there.
+export function closeGap(points, end) {
+  if (hasClose(points, end)) return null;
+  let latest = -Infinity;
+  for (const [t, v] of Array.isArray(points) ? points : [])
+    if (Number.isSafeInteger(t) && t % DAY === 0 && t < end && Number.isFinite(v) && v > 0) latest = Math.max(latest, t);
+  const date = t => new Date(t).toISOString().slice(0, 10);
+  if (latest === -Infinity) return "CoinGecko has no daily prices for this coin.";
+  if (latest === end - DAY) return `CoinGecko has not published this coin's daily price for ${date(end)} 00:00 UTC yet. Try again in a few minutes.`;
+  return `CoinGecko daily prices for this coin stop on ${date(latest)}.`;
+}
+
 // Split oldest-first daily prices ending today into the fit window, the held-out test window that
 // follows it, and today's fit window. fit and test share one boundary price; no test return is in fit.
 export function split(prices) {

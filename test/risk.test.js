@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {bookSteps, classify, DAY, daily, dailyFunding, decide, fillableCoverage, FIT, fit, fitEndQuality, forwardCost, heldOut, holdingCounts, holdingName, impact, legCost, lotCoverage, multiplier, phoenixPositions,
-  priceOrder, proposal, proxyProblem, quality, readSettings, replay, residual, roundLots, routeOf, RULES, settingsSearch, SOL_MINT, split, STEPS, strategies, TEST, THRESHOLDS, walkForward} from "../risk.js";
+import {bookSteps, classify, closeGap, DAY, daily, dailyFunding, decide, fillableCoverage, FIT, fit, fitEndQuality, forwardCost, heldOut, holdingCounts, holdingName, impact, legCost, lotCoverage, multiplier, phoenixPositions,
+  priceOrder, proposal, proxyProblem, PUBLISH_LAG, quality, readSettings, replay, reportEnd, residual, roundLots, routeOf, RULES, settingsSearch, settledEnd, SOL_MINT, split, STEPS, strategies, TEST, THRESHOLDS, walkForward} from "../risk.js";
 
 const JUP_MINT = "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN";
 const market = (symbol, coin, extra = {}) => ({symbol, marketStatus: "active", baseLotsDecimals: 2, takerFee: 0.00035,
@@ -599,4 +599,43 @@ test("offline example snapshot loads without a key and keeps its labels", async 
     assert.equal(new Set(p.rows.map(x => x.symbol)).size, p.rows.length, "one row per market");
     await assert.rejects(report("11111111111111111111111111111111"), /CoinGecko key/);
   } finally { if (saved !== undefined) process.env.COINGECKO_API_KEY = saved; }
+});
+
+// 13 Dec 2026, 00:08 UTC: CoinGecko had the 00:00 point for an xStock but not yet for SOL, BTC or WIF.
+const at = iso => Date.parse(iso);
+const D13 = at("2026-12-13T00:00:00Z"), D12 = D13 - DAY;
+const series = (lastMidnight, n, live) => [...Array.from({length: n}, (_, i) => [lastMidnight - (n - 1 - i) * DAY, 100 + i]), ...(live ? [[live, 999]] : [])];
+
+test("report date: the last UTC midnight that is at least the publish lag old", () => {
+  assert.equal(PUBLISH_LAG, 75 * 60_000);
+  assert.equal(reportEnd(at("2026-12-13T00:00:30Z")), D12);
+  assert.equal(reportEnd(at("2026-12-13T01:14:59Z")), D12);
+  assert.equal(reportEnd(at("2026-12-13T01:15:00Z")), D13);
+  assert.equal(reportEnd(at("2026-12-13T23:59:59Z")), D13);
+});
+
+test("report date: just after midnight the window is full although today's point is missing", () => {
+  const now = at("2026-12-13T00:01:50Z");
+  const points = series(D12, 180, D13 + 10_000); // 180 midnights to 12 Dec, then a live point at 00:00:10
+  assert.equal(daily(points, Math.floor(now / DAY) * DAY, 144).length, 0, "the old rule: no price exactly at today's midnight");
+  const prices = daily(points, reportEnd(now), 144);
+  assert.equal(prices.length, 145);
+  assert.equal(prices.at(-1), 100 + 179);
+  assert.deepEqual(quality(prices, prices.map(() => 1e6), NaN).filter(f => f.level === "block"), []);
+});
+
+test("report date: a late reference series moves the date back one day, or fails", () => {
+  assert.equal(settledEnd(series(D13, 30), D13), D13);
+  assert.equal(settledEnd(series(D12, 30, D13 + 10_000), D13), D12);
+  assert.equal(settledEnd(series(D12 - DAY, 30), D13), null);
+  assert.equal(settledEnd([], D13), null);
+  assert.equal(settledEnd(null, D13), null);
+});
+
+test("report date: a coin without the latest daily price says why", () => {
+  assert.equal(closeGap(series(D13, 30), D13), null);
+  assert.match(closeGap(series(D12, 30, D13 + 10_000), D13), /not published .* 2026-12-13 .* yet/);
+  assert.match(closeGap(series(D12 - 9 * DAY, 30), D13), /stop on 2026-12-03/);
+  assert.match(closeGap([], D13), /no daily prices/);
+  assert.equal(closeGap(series(D13, 30), D12), null, "a later point does not hide the date in use");
 });

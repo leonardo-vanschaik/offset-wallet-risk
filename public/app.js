@@ -52,7 +52,7 @@ async function load(address, push = true) {
     report = data; wallet = address; routes = null; changed = false;
     if (push) saveUrl();
     const source = data.source === "wallet" ? "Public wallet, read-only balances" : data.source === "snapshot" ? "Saved example from " + day(data.end) : "Example portfolio";
-    $("status").textContent = source + ". Data read " + new Date(data.readAt).toLocaleString() + ".";
+    $("status").textContent = source + ". Data read " + new Date(data.readAt).toLocaleString() + ". Daily prices through " + day(data.end) + " 00:00 UTC.";
     $("banner").hidden = data.source === "wallet";
     $("banner").textContent = "Illustrative holdings: the quantities are made up to show each case. Prices, Phoenix markets, order books and funding are real" + (data.source === "snapshot" ? " as saved on " + day(data.end) + (data.note ? " (" + data.note + ")" : "") : "") + ".";
     for (const id of ["summary", "assets"]) $(id).hidden = false;

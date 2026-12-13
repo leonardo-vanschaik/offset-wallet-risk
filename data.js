@@ -1,6 +1,6 @@
 import {readFile} from "node:fs/promises";
-import {split, bookSteps, classify, proxyProblem, roundLots, RULES, STABLE, DAY, dailyFunding, daily, FIT, fit, HISTORY, phoenixPositions, pickProxy, quality, REF_COINS, REFS,
-  replay, SOL_MINT, TEST, walkForward, WSOL_MINT} from "./risk.js";
+import {split, bookSteps, classify, closeGap, proxyProblem, roundLots, RULES, STABLE, DAY, dailyFunding, daily, FIT, fit, HISTORY, phoenixPositions, pickProxy, quality, REF_COINS, REFS,
+  replay, reportEnd, settledEnd, SOL_MINT, TEST, walkForward, WSOL_MINT} from "./risk.js";
 
 // Illustrative quantities only. Every row is identified by mint, like a wallet row.
 export const EXAMPLE = [
@@ -34,12 +34,16 @@ async function pool(items, size, work) {
   }));
   return out;
 }
-async function json(url, headers = {}) {
-  const res = await fetch(url, {headers, signal: AbortSignal.timeout(12_000), redirect: "error"});
-  if (!res.ok) throw Error(res.status === 429 ? "Data provider rate limit. Try again later." : "Data provider unavailable (HTTP " + res.status + ").");
-  return res.json();
+// CoinGecko answers HTTP 429 with Retry-After when the per-minute limit is hit. Up to three attempts,
+// each wait capped at 5 seconds.
+async function cg(path) {
+  for (let attempt = 1; ; attempt++) {
+    const res = await fetch("https://pro-api.coingecko.com/api/v3" + path, {headers: {"x-cg-pro-api-key": process.env.COINGECKO_API_KEY}, signal: AbortSignal.timeout(12_000), redirect: "error"});
+    if (res.ok) return res.json();
+    if (res.status !== 429 || attempt >= 3) throw Error(res.status === 429 ? "Data provider rate limit. Try again later." : "Data provider unavailable (HTTP " + res.status + ").");
+    await new Promise(r => setTimeout(r, Math.min(5, Number(res.headers.get("retry-after")) || attempt) * 1000));
+  }
 }
-const cg = path => json("https://pro-api.coingecko.com/api/v3" + path, {"x-cg-pro-api-key": process.env.COINGECKO_API_KEY});
 // Phoenix's public API limits bursts and answers HTTP 429 with Retry-After. Requests run two at a
 // time and honor Retry-After (capped at 5 seconds) for up to four attempts.
 let phxActive = 0;
@@ -94,11 +98,15 @@ const coinInfo = id => cached("info:" + id, 86_400_000, async () => {
   const s = d.detail_platforms?.solana;
   return s?.contract_address ? {mint: s.contract_address, decimals: s.decimal_place} : null;
 });
-const chart = (id, end) => cached("chart:" + id + ":" + end, 1_800_000, async () => {
-  const d = await cg("/coins/" + encodeURIComponent(id) + "/market_chart?vs_currency=usd&days=180&interval=daily");
+// One request per coin, kept 10 minutes. The series for a report date is derived from it, so a report
+// that moves its date back one day (see settledEnd) needs no second request.
+const rawChart = id => cached("chart:" + id, 600_000, () => cg("/coins/" + encodeURIComponent(id) + "/market_chart?vs_currency=usd&days=180&interval=daily"));
+async function chart(id, end) {
+  const d = await rawChart(id);
   const last = Array.isArray(d.prices) ? d.prices.at(-1) : null;
-  return {prices: daily(d.prices, end, HISTORY), volumes: daily(d.total_volumes, end, HISTORY, false), last: Number.isFinite(last?.[1]) ? last[1] : NaN};
-});
+  return {prices: daily(d.prices, end, HISTORY), volumes: daily(d.total_volumes, end, HISTORY, false), last: Number.isFinite(last?.[1]) ? last[1] : NaN,
+    gap: closeGap(d.prices, end)};
+}
 const markets = () => cached("markets", 60_000, () => phx("/v1/view/exchange/markets"));
 const marks = () => cached("marks", 60_000, async () => new Map(((await phx("/v1/markets/stats/latest")).markets || []).map(m => [m.symbol, m.mark_price])));
 const book = sym => cached("book:" + sym, 30_000, () => phx("/v1/view/orderbook/" + encodeURIComponent(sym)));
@@ -153,7 +161,9 @@ async function analyze(row, ctx) {
     return h;
   }
   if (c.kind === "none" || c.kind === "cash" || !series) { if (!series && c.kind !== "cash" && c.kind !== "none") h.kind = "none"; return h; }
-  h.flags.push(...quality(series.prices, series.volumes, row.reserve));
+  // A coin whose latest daily price is missing says so, instead of "0 consecutive daily prices".
+  if (series.gap) h.flags.push({level: "block", text: series.gap});
+  else h.flags.push(...quality(series.prices, series.volumes, row.reserve));
   if (h.flags.some(f => f.level === "block")) { h.kind = "none"; h.reason = "Cannot be assessed: " + h.flags.find(f => f.level === "block").text; return h; }
 
   const p = series.prices, n = p.length;
@@ -219,11 +229,15 @@ function fundingFlags(h, sym, x) {
     h.flags.push({level: "warn", text: `Phoenix ${sym} funding covers ${x.funding.hours} of ${x.funding.expected} test-window hours. Gaps use the window average.`});
 }
 
-async function loadReport(owner) {
-  const end = Math.floor(Date.now() / DAY) * DAY;
-  const [{rows, count, totalUsd}, list, markMap, solChart, btcChart] = await Promise.all([
-    owner ? readWallet(owner) : readExample(), markets(), marks(), chart("solana", end), chart("bitcoin", end)]);
+async function loadReport(owner, now) {
+  const [{rows, count, totalUsd}, list, markMap, solRaw] = await Promise.all([
+    owner ? readWallet(owner) : readExample(), markets(), marks(), rawChart("solana")]);
   if (!Array.isArray(list) || !list.length) throw Error("Phoenix directory unavailable.");
+  // The report date: the last UTC midnight old enough for CoinGecko to have published it, moved back
+  // one day if the SOL reference still lacks it.
+  const end = settledEnd(solRaw.prices, reportEnd(now));
+  if (end === null) throw Error("CoinGecko daily prices are delayed. Try again later.");
+  const [solChart, btcChart] = await Promise.all([chart("solana", end), chart("bitcoin", end)]);
   const refs = {SOL: solChart.prices, BTC: btcChart.prices}, refLast = {SOL: solChart.last, BTC: btcChart.last};
   const refMarkets = {};
   for (const name of REFS) {
@@ -261,10 +275,10 @@ async function loadReport(owner) {
     fit: {start: end - (TEST + FIT) * DAY, end: end - TEST * DAY}, test: {start: end - TEST * DAY, end}, today: {start: end - FIT * DAY, end},
     count, returned: rows.length, totalUsd, analyzed: analyzed.length, maxAnalyzed: MAX_ANALYZED, event, holdings, books, phoenix};
 }
-export async function report(owner) {
+export async function report(owner, now = Date.now()) {
   try {
     if (!process.env.COINGECKO_API_KEY) throw Error("Live data requires a server-side CoinGecko key.");
-    return await cached("report:" + (owner || "example"), 45_000, () => loadReport(owner));
+    return await cached("report:" + (owner || "example"), 45_000, () => loadReport(owner, now));
   } catch (e) {
     if (owner) throw e;
     const saved = JSON.parse(await readFile(new URL("./sample.json", import.meta.url), "utf8"));

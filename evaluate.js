@@ -21,7 +21,7 @@ const CRITERIA = {
   maxPriceMiss: 0.01    // C4: at most 1% of traded market-days miss the 5% price match
 };
 import {mkdir, writeFile} from "node:fs/promises";
-import {DAY, daily, fitEndQuality, HISTORY, medianSqRemoved, multiplier, quality, REF_COINS, REFS, THRESHOLDS, walkForward} from "./risk.js";
+import {DAY, daily, fitEndQuality, HISTORY, medianSqRemoved, multiplier, quality, REF_COINS, REFS, reportEnd, THRESHOLDS, walkForward} from "./risk.js";
 const OUT = "frozen-rules-fit-end-gate";
 const SUPERSEDES = "2026-12-06-frozen-rules.md";
 
@@ -45,7 +45,7 @@ async function get(url, headers = {}) {
 }
 const cg = path => get("https://pro-api.coingecko.com/api/v3" + path, {"x-cg-pro-api-key": process.env.COINGECKO_API_KEY});
 const phx = path => get("https://perp-api.phoenix.trade" + path);
-const end = Math.floor(Date.now() / DAY) * DAY;
+const end = reportEnd(Date.now());
 const charts = new Map();
 async function chart(id) {
   if (!charts.has(id)) {
