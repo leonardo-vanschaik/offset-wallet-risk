@@ -868,7 +868,7 @@ export function factLines(info, pools) {
     add(`Top 10 holders own ${top.toFixed(1)}% of the supply${Number.isFinite(count) && count > 0 ? ` (${count.toLocaleString("en-US")} holders)` : ""}.`);
   if (Array.isArray(pools)) {
     const best = pools.map(p => ({usd: Number(p?.reserve_in_usd), created: String(p?.pool_created_at || "").slice(0, 10)})).filter(p => Number.isFinite(p.usd)).sort((a, b) => b.usd - a.usd)[0];
-    add(best ? `Largest pool holds ${usd(best.usd)}${best.created ? ", created " + best.created : ""}.` : "No liquidity pool found.");
+    add(best ? `Largest pool: ${usd(best.usd)} reserve reported${best.created ? ", created " + best.created : ""}.` : "No liquidity pool found.");
   }
   const authority = (name, v, risk) => v === "yes" ? add(`${name} authority is live: ${risk}.`, "warn") : add(`${name} authority: ${v === "no" ? "revoked" : "not reported"}.`);
   if (info) {
@@ -893,19 +893,23 @@ export const noHedgeLeg = h => h.kind !== "cash" && !h.proxy && !(h.direct && !h
 
 const finePct = x => (Math.abs(x) * 100).toFixed(Math.abs(x) < 0.01 ? 2 : 1) + "%";
 // The sell line for a holding. x is its exit record: {status: "ok", out, value, cost, share, impact, route, at},
-// {status: "none"} when Jupiter finds no route, or {status: "unavailable"}.
+// {status: "partial", part, ...} when Jupiter can route only the share `part` of the balance (value and cost
+// then refer to that part), {status: "none"} when Jupiter finds no route, or {status: "unavailable"}.
 export function exitText(x) {
   if (!x) return "";
-  if (x.status === "none") return "Sell all now: Jupiter finds no sell route for this token.";
-  if (x.status !== "ok") return "Sell all now: quote unavailable.";
+  if (x.status === "none") return "Sell all now: Jupiter finds no sell route for this token. A reported value or pool reserve cannot be realized there.";
+  if (x.status !== "ok" && x.status !== "partial") return "Sell all now: quote unavailable.";
+  const partial = x.status === "partial";
   const versus = x.cost == null ? "No reliable value to compare it with."
-    : `That is ${usd(Math.abs(x.cost))} (${finePct(x.share)}) ${x.cost >= 0 ? "less" : "more"} than its ${usd(x.value)} value at the CoinGecko price.`;
+    : `That is ${usd(Math.abs(x.cost))} (${finePct(x.share)}) ${x.cost >= 0 ? "less" : "more"} than ${partial ? "the" : "its"} ${usd(x.value)} value${partial ? " of that part" : ""} at the CoinGecko price.`;
   const when = String(x.at || "").slice(0, 16).replace("T", " ");
-  return `Sell all now: receive ${usd(x.out)} USDC. ${versus} Jupiter quote${when ? " at " + when + " UTC" : ""}${Number.isFinite(x.impact) ? ", price impact " + finePct(x.impact) : ""}${x.route?.length ? ", route " + x.route.join(", ") : ""}.`;
+  const lead = partial ? `Jupiter cannot route the full amount. Its largest route sells ${Math.round(x.part * 100)}% of the holding for ${usd(x.out)} USDC.` : `receive ${usd(x.out)} USDC.`;
+  return `Sell all now: ${lead} ${versus} Jupiter quote${when ? " at " + when + " UTC" : ""}${Number.isFinite(x.impact) ? ", price impact " + finePct(x.impact) : ""}${x.route?.length ? ", route " + x.route.join(", ") : ""}.`;
 }
 // The same in a few words, for lists and verdicts. Empty when there is no quote.
 export function exitShort(x) {
   if (x?.status === "none") return "Jupiter finds no sell route";
+  if (x?.status === "partial") return `Jupiter can sell only ${Math.round(x.part * 100)}% of it now`;
   if (x?.status !== "ok") return "";
   if (x.cost == null) return `selling it all now returns ${usd(x.out)}`;
   return x.cost >= 0 ? `selling it all now costs ${usd(x.cost)} (${finePct(x.share)} of its value)` : `selling it all now returns ${usd(-x.cost)} (${finePct(x.share)}) more than its value`;

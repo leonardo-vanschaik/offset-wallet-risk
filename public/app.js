@@ -1,5 +1,5 @@
-import {connect as connectWallet, disconnect as disconnectWallet, isPhone, listen, phoenixMarketLink, shortAddress, solflareBrowseLink} from "/wallet.js";
-import {decide, fillableCoverage, heldOut, holdingCounts, holdingName, lotCoverage, proposal, readSettings, routeOf, RULES, settingsSearch, strategies, TEST} from "/risk.js";
+import {connect as connectWallet, disconnect as disconnectWallet, isPhone, jupiterSwapLink, listen, phoenixMarketLink, shortAddress, solflareBrowseLink} from "/wallet.js";
+import {decide, exitShort, exitText, fillableCoverage, heldOut, holdingCounts, holdingName, lotCoverage, noHedgeLeg, proposal, readSettings, routeOf, RULES, settingsSearch, strategies, TEST} from "/risk.js";
 const $ = id => document.getElementById(id);
 const money = n => {
   if (!Number.isFinite(n)) return "n/a";
@@ -116,6 +116,21 @@ function row(h) {
     const v = node("p", "", "verdict"); v.dataset.verdict = report.holdings.indexOf(h); wrap.append(v);
   }
   for (const f of h.flags || []) wrap.append(node("p", (f.level === "block" ? "Blocked: " : "Warning: ") + f.text, "flag " + f.level));
+  // Exit check: what selling the holding returns now, and facts about a token that cannot be hedged.
+  if (h.exit) {
+    const x = h.exit, live = x.status === "ok" || x.status === "partial";
+    const p = node("p", null, "exit" + (x.status === "none" || x.status === "partial" ? " warn" : ""));
+    if (noHedgeLeg(h)) p.append(node("b", "No hedge available. "));
+    p.append(document.createTextNode(exitText(x) + (live ? " " : "")));
+    if (live) p.append(outside(jupiterSwapLink(h.mint), "Open this swap on Jupiter"), document.createTextNode(". Offset places no order."));
+    wrap.append(p);
+  }
+  if (h.facts?.length) {
+    const ul = node("ul", null, "facts");
+    ul.append(node("li", "Token facts from CoinGecko onchain data:", "lead"));
+    for (const f of h.facts) ul.append(node("li", f.text, f.level === "warn" ? "warn" : ""));
+    wrap.append(ul);
+  }
   const more = node("details", null, "more");
   more.append(node("summary", h.path ? "Compare routes, checks and held-out windows" : "Mint and checks"));
   if (h.path) { const t = node("div", null, "compare"); t.dataset.compare = report.holdings.indexOf(h); more.append(t); }
@@ -196,7 +211,7 @@ function drawProposal(p, c) {
     const parts = [p.shortfall.length && "uncovered share of hedged holdings " + money(p.uncoveredHedged), p.unhedged.length && "holdings with no order " + money(p.uncoveredNoOrder)].filter(Boolean);
     li("Left unhedged today: " + money(p.uncovered) + (parts.length > 1 ? " = " + parts.join(" + ") : "") + "." +
       (p.shortfall.length ? " Uncovered share: " + listNames(p.shortfall.map(u => ({...u, why: pct(u.share) + " uncovered"}))) + "." : "") +
-      (p.unhedged.length ? " No order: " + listNames(p.unhedged) + "." : ""), "warn");
+      (p.unhedged.length ? " No order: " + listNames(p.unhedged.map(u => { const s = exitShort(report.holdings[u.index]?.exit); return s ? {...u, why: u.why + "; " + s} : u; })) + "." : ""), "warn");
   } else li("Left unhedged today: none. The orders above cover every holding in full.");
   $("bluf").replaceChildren(...bluf);
 
@@ -311,6 +326,7 @@ function compare(h, c, rules) {
   const scroll = node("div", null, "table-wrap"); scroll.append(t);
   const wrap = node("div"); wrap.append(note, scroll);
   if (h.proxyRejected) wrap.append(node("p", "Proxy: " + h.proxyRejected.replace(/^No proxy hedge: /, ""), "sub table-note"));
+  if (h.exit) wrap.append(node("p", exitText(h.exit).replace(/^Sell all now: (\w)/, (_, a) => "Sell instead of hedging: " + a) + " A sale ends the position. A hedge keeps it.", "sub table-note"));
   return wrap;
 }
 
@@ -332,6 +348,9 @@ function render() {
     const share = leg ? rounded(c * lotCoverage(leg), lotCoverage(leg)) : "";
     const hit = inOrder.get(i);
     let text = "Today: " + d.text + (share ? " The short " + share + "." : "");
+    // A holding that gets no hedge still gets a number: what selling it returns now.
+    const sell = route.route === "none" ? exitShort(h.exit) : "";
+    if (sell) text += " " + sell[0].toUpperCase() + sell.slice(1) + ".";
     let lead = d.choice === null && c > 0 ? "No hedge route." : route.route === "none" ? "Not attractive." : route.partial ? "Partial hedge: removes " + pct(route.share) + " of its risk." : "Worth considering.";
     let cls = route.route === "none" ? "stop" : route.partial ? "partial" : "go";
     if (hit) {

@@ -147,7 +147,12 @@ const jupQuote = (mint, amount) => cached("jup:" + mint + ":" + amount, 60_000, 
   const res = await fetch(`https://lite-api.jup.ag/swap/v1/quote?inputMint=${encodeURIComponent(mint)}&outputMint=${USDC_MINT}&amount=${amount}&slippageBps=50`,
     {signal: AbortSignal.timeout(8000), redirect: "error"});
   if (res.status === 400) {
-    const code = (await res.json().catch(() => null))?.errorCode;
+    const e = await res.json().catch(() => null), code = e?.errorCode;
+    // A balance too large for any route: Jupiter names the largest part it can sell.
+    if (code === "ROUTE_PLAN_DOES_NOT_CONSUME_ALL_THE_AMOUNT") {
+      const part = Number(e.meta?.partialInAmount) / Number(amount), out = Number(e.meta?.partialOutAmount) / 1e6;
+      return part > 0 && part < 1 && out > 0 ? {status: "partial", part, out, impact: NaN, route: [], at: new Date().toISOString()} : {status: "none"};
+    }
     return {status: ["TOKEN_NOT_TRADABLE", "COULD_NOT_FIND_ANY_ROUTE", "NO_ROUTES_FOUND"].includes(code) ? "none" : "unavailable"};
   }
   if (!res.ok) throw Error("Jupiter quote unavailable (HTTP " + res.status + ").");
@@ -160,7 +165,8 @@ async function sellQuote(h) {
   const amount = rawAmount(h.units, h.decimals, h.raw);
   if (!amount) return {status: "unavailable"};
   const q = await jupQuote(h.mint === SOL_MINT ? WSOL_MINT : h.mint, amount).catch(() => ({status: "unavailable"}));
-  return q.status === "ok" ? {...q, ...exitCost(Number.isFinite(h.usd) && h.usd > 0 ? h.usd : null, q.out)} : q;
+  const value = Number.isFinite(h.usd) && h.usd > 0 ? h.usd : null;
+  return q.status === "ok" ? {...q, ...exitCost(value, q.out)} : q.status === "partial" ? {...q, ...exitCost(value === null ? null : value * q.part, q.out)} : q;
 }
 // Facts for a token with no hedge: holder concentration, authorities and pools, from CoinGecko onchain data.
 const tokenFacts = mint => cached("facts:" + mint, 3_600_000, async () => {

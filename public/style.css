@@ -89,6 +89,7 @@ input[type=number]{background:var(--bg);border:1px solid var(--line);border-radi
 .verdict.partial{border-color:var(--warn)}.verdict.partial b{color:var(--warn)}
 .verdict.stop{border-color:var(--bad)}.verdict.stop b{color:var(--bad)}
 .verdict.small{border-color:var(--soft)}.verdict.small b{color:var(--soft)}
+.exit{font-size:13px;margin-top:8px;overflow-wrap:anywhere}.exit.warn{color:var(--warn)}.exit a{color:inherit}.facts{list-style:none;padding:0;margin:6px 0 0;font-size:12px;color:var(--soft)}.facts li{padding:1px 0}.facts .lead{color:var(--text)}.facts .warn{color:var(--warn)}
 .flag{font-size:12px;margin-top:5px}.flag.warn{color:var(--warn)}.flag.block{color:var(--bad);font-weight:600}
 .more{margin-top:8px}.more summary{font-size:13px;cursor:pointer;min-height:24px;padding:3px 0}
 .checks{list-style:none;padding:0;margin:8px 0;font-size:12px}.checks li{padding:2px 0;color:var(--soft)}

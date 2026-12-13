@@ -779,6 +779,7 @@ test("stock basis: the held-out decision and the held-out strategies ignore the 
   h.direct.today.basis = 0.5;
   assert.equal(JSON.stringify([decide(h, 1, RULES, "replay"), strategies([h], 1, RULES, BOOKS)]), before);
   assert.notDeepEqual(decide(h, 1, RULES, "today").options.direct.left, JSON.parse(before)[0].options.direct.left);
+});
 
 // Exit check: what selling a holding returns today, and facts about tokens that cannot be hedged.
 test("exit: raw token amount without float error", () => {
@@ -820,7 +821,7 @@ test("exit: token facts are stated as facts, warnings only for live authorities 
   const lines = factLines(arc, pools);
   const text = lines.map(l => l.text).join(" | ");
   assert.match(text, /Top 10 holders own 93\.0% of the supply \(1,076 holders\)/);
-  assert.match(text, /Largest pool holds \$8,588, created 2026-09-15/);
+  assert.match(text, /Largest pool: \$8,588 reserve reported, created 2026-09-15/);
   assert.match(text, /Mint authority: revoked/); assert.match(text, /Freeze authority: revoked/);
   assert.match(text, /Honeypot check: unknown/);
   assert.match(text, /GeckoTerminal score 52 of 100/);
@@ -859,7 +860,11 @@ test("exit: the sell line states proceeds, the gap to the CoinGecko value, time 
   const blind = {status: "ok", ...exitCost(null, 3.12), impact: NaN, route: ["Pump.fun"], at: "2026-12-13T00:41:07Z"};
   assert.equal(exitText(blind), "Sell all now: receive $3.12 USDC. No reliable value to compare it with. Jupiter quote at 2026-12-13 00:41 UTC, route Pump.fun.");
   assert.equal(exitShort(blind), "selling it all now returns $3.12");
-  assert.equal(exitText({status: "none"}), "Sell all now: Jupiter finds no sell route for this token.");
+  // Jupiter cannot route the whole balance: the largest part it can sell, against the value of that part.
+  const part = {status: "partial", part: 0.27, ...exitCost(155232, 147063), impact: NaN, route: [], at: "2026-12-13T00:41:07Z"};
+  assert.equal(exitText(part), "Sell all now: Jupiter cannot route the full amount. Its largest route sells 27% of the holding for $147,063 USDC. That is $8,169 (5.3%) less than the $155,232 value of that part at the CoinGecko price. Jupiter quote at 2026-12-13 00:41 UTC.");
+  assert.equal(exitShort(part), "Jupiter can sell only 27% of it now");
+  assert.equal(exitText({status: "none"}), "Sell all now: Jupiter finds no sell route for this token. A reported value or pool reserve cannot be realized there.");
   assert.equal(exitShort({status: "none"}), "Jupiter finds no sell route");
   assert.equal(exitText({status: "unavailable"}), "Sell all now: quote unavailable.");
   assert.equal(exitShort({status: "unavailable"}), "");
