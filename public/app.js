@@ -473,6 +473,7 @@ async function useWallet(w) {
   $("walletList").hidden = true; $("formError").hidden = true;
   try {
     const address = await connectWallet(w);
+    if (!B58.test(address)) throw Error("the wallet returned no Solana address");
     connected = w; $("wallet").value = address; $("connect").textContent = "Disconnect";
     $("connected").textContent = "Connected with " + w.name + ": " + shortAddress(address) + ". Read only. Nothing is signed.";
     load(address);

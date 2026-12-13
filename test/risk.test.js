@@ -739,3 +739,44 @@ test("stock basis: a stock hedge keeps the tracking gap measured on the held-out
   const plain = proposal([holding({kind: "direct", r2: 1})], 1, RULES, BOOKS, {ok: true, status: "example", positions: {}, orders: {}});
   assert.equal(plain.rows[0].basisUnmeasured, true);
 });
+
+test("stock route: every identity check gates it, and the held-out test uses only the days before the test window", () => {
+  const token = Array.from({length: TEST + 1}, () => 409), marksOk = token.map(p => p * 1.002), prior = {token, marks: marksOk};
+  const stock = {market: TSLA, listed: true, rwa: TESLA};
+  // A failed mint or decimals check keeps the route unverified, even when CoinGecko lists the token and prices track.
+  const wrongMint = stockRoute(classify(tslaRow, {...tslaCtx, info: {mint: "Other", decimals: 8}, stock}), token, marksOk, RULES, prior);
+  assert.equal(wrongMint.verified, false); assert.equal(wrongMint.replayVerified, false); assert.match(wrongMint.reason, /Mint matches/);
+  const noInfo = stockRoute(classify(tslaRow, {...tslaCtx, info: null, stock}), token, marksOk, RULES, prior);
+  assert.equal(noInfo.verified, false); assert.equal(noInfo.replayVerified, false);
+  const wrongDecimals = stockRoute(classify(tslaRow, {...tslaCtx, info: {mint: "Xs", decimals: 6}, stock}), token, marksOk, RULES, prior);
+  assert.equal(wrongDecimals.verified, false); assert.match(wrongDecimals.reason, /decimals/i);
+  // No look-ahead: a drift inside the held-out days changes today's route, not the held-out test.
+  const listed = classify(tslaRow, {...tslaCtx, stock});
+  const later = stockRoute(listed, token.map((p, i) => i === 9 ? p * 1.06 : p), marksOk, RULES, prior);
+  assert.equal(later.verified, false, "today's route needs the latest days");
+  assert.equal(later.replayVerified, true, "the held-out test keeps a stock that drifted inside the held-out days");
+  const earlier = stockRoute(listed, token, marksOk, RULES, {token: token.map((p, i) => i === 2 ? p * 1.06 : p), marks: marksOk});
+  assert.equal(earlier.verified, true); assert.equal(earlier.replayVerified, false); assert.equal(earlier.priorCheck.ok, false);
+  assert.match(earlier.priorCheck.label, /^Held-out test only/); assert.match(earlier.priorCheck.detail, /5\.47%/);
+  const none = stockRoute(listed, token, marksOk);
+  assert.equal(none.verified, true); assert.equal(none.replayVerified, false, "no earlier marks: the held-out test does not use the route");
+  assert.match(none.priorCheck.detail, /marks missing/i);
+});
+
+test("stock classification: an ordinary token whose symbol starts with a stock ticker keeps ordinary wording", () => {
+  // The RWA record could not be read (listed null) and the token is not priced like the share.
+  const meme = classify({...tslaRow, symbol: "TSLAI", coin: "tesla-ai-meme"}, {...tslaCtx, price: 0.01, stock: {market: TSLA, listed: null}});
+  assert.equal(meme.kind, "proxy"); assert.match(meme.reason, /^No Phoenix market for this asset/);
+  assert.ok(!meme.checks.some(c => /stock/i.test(c.label)), "no stock checks are shown");
+  // Priced like the share with an unreadable record: the stock checks stay visible and the route stays unverified.
+  const unread = classify(tslaRow, {...tslaCtx, stock: {market: TSLA, listed: null}});
+  assert.equal(unread.kind, "stock"); assert.equal(unread.listed, false);
+});
+
+test("stock basis: the held-out decision and the held-out strategies ignore the tracking gap measured on held-out days", () => {
+  const h = holding({kind: "direct", r2: 1});
+  const before = JSON.stringify([decide(h, 1, RULES, "replay"), strategies([h], 1, RULES, BOOKS)]);
+  h.direct.today.basis = 0.5;
+  assert.equal(JSON.stringify([decide(h, 1, RULES, "replay"), strategies([h], 1, RULES, BOOKS)]), before);
+  assert.notDeepEqual(decide(h, 1, RULES, "today").options.direct.left, JSON.parse(before)[0].options.direct.left);
+});

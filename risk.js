@@ -209,16 +209,28 @@ export function stockTracks(token, marks, tol = RULES.priceTolerance) {
 // Final state of a tokenized stock route. c is the classify result of kind "stock"; token and marks are
 // the held-out daily closes. Verified means: CoinGecko's RWA record lists the token under the stock, and
 // the token price tracked the Phoenix mark on every held-out day. One token is then hedged as one share.
-export function stockRoute(c, token, marks, rules = RULES) {
-  const t = stockTracks(token, marks, rules.priceTolerance), sym = c.market.symbol, pc = x => (x * 100).toFixed(2) + "%";
+//
+// prior = {token, marks} holds the same closes for the days before the test window. The held-out test may
+// use the route only when it tracked on those earlier days (replayVerified), so a drift inside the held-out
+// days cannot remove a stock from its own test. Every identity check of classify must pass in both cases.
+export function stockRoute(c, token, marks, rules = RULES, prior = null) {
+  const tol = rules.priceTolerance, sym = c.market.symbol, pc = x => (x * 100).toFixed(2) + "%";
+  const t = stockTracks(token, marks, tol), b = prior ? stockTracks(prior.token, prior.marks, tol) : {ok: false, maxGap: null};
   const check = {label: "Token price tracked the Phoenix mark on every held-out day", ok: t.ok,
-    detail: t.maxGap === null ? `Phoenix ${sym} daily marks missing in the test window` : `Largest gap ${pc(t.maxGap)} over ${token.length} daily closes (limit ${pc(rules.priceTolerance)})`};
-  if (c.listed && t.ok)
-    return {verified: true, check, stock: {ticker: sym, rwa: c.rwa, maxGap: t.maxGap},
+    detail: t.maxGap === null ? `Phoenix ${sym} daily marks missing in the test window` : `Largest gap ${pc(t.maxGap)} over ${token.length} daily closes (limit ${pc(tol)})`};
+  const priorCheck = {label: "Held-out test only: token price tracked the Phoenix mark in the days before the test window", ok: b.ok,
+    detail: b.maxGap === null ? `Phoenix ${sym} daily marks missing before the test window` : `Largest gap ${pc(b.maxGap)} over ${prior.token.length} daily closes (limit ${pc(tol)})`};
+  const failed = (c.checks || []).filter(k => !k.ok).map(k => k.label);
+  const identity = c.listed === true && !failed.length;
+  if (identity && t.ok)
+    return {verified: true, replayVerified: b.ok, check, priorCheck, stock: {ticker: sym, rwa: c.rwa, maxGap: t.maxGap},
       reason: `Verified Phoenix ${sym} stock perp. CoinGecko lists this token under ${c.rwa.name}, and its price stayed within ${pc(t.maxGap)} of the Phoenix mark over the held-out days. One token is hedged as one share.`};
-  const why = !c.listed ? "CoinGecko's RWA record for this stock could not be read" : t.maxGap === null ? `Phoenix ${sym} daily marks are missing in the test window`
+  const why = failed.length === 1 && c.listed !== true ? "CoinGecko's RWA record for this stock could not be read"
+    : failed.length ? "these checks failed: " + failed.join("; ")
+    : t.maxGap === null ? `Phoenix ${sym} daily marks are missing in the test window`
     : `the token price moved ${pc(t.maxGap)} away from the Phoenix mark on a held-out day`;
-  return {verified: false, check, stock: null, reason: `Phoenix lists a ${sym} stock perp and its price matches today, but the route is not verified: ${why}. Not used as a direct hedge.`};
+  return {verified: false, replayVerified: identity && b.ok, check, priorCheck, stock: null,
+    reason: `Phoenix lists a ${sym} stock perp and its price matches today, but the route is not verified: ${why}. Not used as a direct hedge.`};
 }
 
 // The first earnings date of a Phoenix stock market inside the next `days` days, as YYYY-MM-DD, or null.
@@ -272,7 +284,12 @@ export function classify(row, ctx) {
     // RWA record must list the token under that stock. A token it does not list is not a stock token.
     const st = ctx.stock ?? {market: stockTicker(row.symbol, ctx.markets), listed: null};
     const stock = st.market;
-    if (!stock || st.listed === false) return {kind: "proxy", coin, checks, flags, reason: "No Phoenix market for this asset. Only a SOL or BTC proxy can be modeled."};
+    const ordinary = {kind: "proxy", coin, checks, flags, reason: "No Phoenix market for this asset. Only a SOL or BTC proxy can be modeled."};
+    if (!stock || st.listed === false) return ordinary;
+    // When the RWA record could not be read, only a token priced like the share keeps the stock checks.
+    // Any other token whose symbol happens to start with a ticker is an ordinary token.
+    const gap = ctx.marks?.get(stock.symbol) / ctx.price - 1;
+    if (st.listed !== true && !(Math.abs(gap) <= RULES.priceTolerance)) return ordinary;
     let ok = check("Phoenix stock perp for this ticker", true, `${stock.symbol} tracks one share`);
     ok = check("Market status active", stock.marketStatus === "active", stock.marketStatus) && ok;
     ok = priceCheck(stock.symbol, 1) && ok;
@@ -583,8 +600,9 @@ const toLots = (x, lot) => Math.sign(x) * roundLots(Math.abs(x), lot);
 // Two separate measures per market:
 // - matched: dollar size of the resulting short at the book mid, against the beta-matched value (exposure).
 // - riskLeft: one-sigma TEST-day price risk left, summed per holding (an upper bound, as if the holdings
-//   moved together). A proxy leg keeps residual risk from R squared; a direct leg keeps only the
-//   uncovered share, and its basis risk is not measured (basisUnmeasured).
+//   moved together). A proxy leg keeps residual risk from R squared; a direct leg keeps the uncovered
+//   share. A stock leg also keeps its measured tracking gap (leg.basis); for other direct legs basis risk
+//   is not measured (basisUnmeasured).
 export function proposal(holdings, c, rules = RULES, books = {}, phoenix = null) {
   const known = phoenix?.ok === true;
   const groups = new Map();

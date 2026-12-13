@@ -76,3 +76,11 @@ test("wallet: short address, phone detection and outside links", () => {
     "https://jup.ag/swap?sell=So11111111111111111111111111111111111111112&buy=EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", "native SOL sells as wrapped SOL");
   assert.equal(jupiterSwapLink("not a mint"), "https://jup.ag/swap");
 });
+
+test("wallet: no page script names a signing feature", async () => {
+  const {readFile} = await import("node:fs/promises");
+  for (const file of ["wallet.js", "app.js"]) {
+    const source = await readFile(new URL("../public/" + file, import.meta.url), "utf8");
+    assert.doesNotMatch(source, /signTransaction|signMessage|signAndSend|signIn|solana:sign/, file);
+  }
+});

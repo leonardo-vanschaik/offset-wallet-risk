@@ -112,10 +112,12 @@ async function chart(id, end) {
 const rwaList = () => cached("rwa:list", 86_400_000, () => cg("/rwas/list"));
 const rwaCoins = id => cached("rwa:coins:" + id, 86_400_000, async () => {
   const ids = new Set();
-  for (let page = 1; page <= 5; page++) {
+  for (let page = 1; ; page++) {
     const tickers = (await cg(`/rwas/${encodeURIComponent(id)}/tickers?page=${page}`)).tickers || [];
     for (const t of tickers) if (t.coin_id) ids.add(t.coin_id);
     if (tickers.length < 100) break;
+    // An incomplete list is not an answer: the caller then reports the record as unreadable.
+    if (page >= 10) throw Error("CoinGecko RWA ticker list is longer than 10 pages.");
   }
   return ids;
 });
@@ -139,7 +141,7 @@ const funding = (sym, end) => cached("funding:" + sym + ":" + end, 600_000, asyn
 // Existing Phoenix positions and resting orders of the wallet (public, no key; trader account index 0).
 const traderState = owner => phx("/v1/trader/state/" + encodeURIComponent(owner));
 const candles = (sym, end) => cached("candles:" + sym + ":" + end, 600_000, () =>
-  phx(`/v1/candles/${encodeURIComponent(sym)}?timeframe=1d&startTime=${end - (TEST + 2) * DAY}`));
+  phx(`/v1/candles/${encodeURIComponent(sym)}?timeframe=1d&startTime=${end - (2 * TEST + 2) * DAY}`));
 
 // Phoenix mark closes on each held-out date. A candle opened at T closes at T + 1 day.
 function markPath(rows, start) {
@@ -159,7 +161,9 @@ async function hedgeInputs(sym, end, qtyReplay, qtyToday) {
     funding: rates ? dailyFunding(rates, start, TEST) : null,
     prior: rates ? recentRate(rates, start - TEST * DAY, TEST) : null,
     recent: rates ? recentRate(rates, Math.floor(Date.now() / 3_600_000) * 3_600_000 - TEST * DAY, TEST) : null,
-    marks: markPath(c, start)
+    marks: markPath(c, start),
+    // The same closes for the TEST days before the fit end, for checks that the held-out test may use.
+    priorMarks: markPath(c, start - TEST * DAY)
   };
 }
 
@@ -207,10 +211,11 @@ async function analyze(row, ctx) {
     const x = await hedgeInputs(m.symbol, ctx.end, qty, qty);
     // A tokenized stock becomes a direct route only when CoinGecko lists it under the stock and its price
     // tracked the Phoenix mark on every held-out day. Otherwise it stays unverified and is never chosen.
-    let unverified = false;
+    // The held-out test decides at the fit end, so its leg is verified on the days before the test window.
+    let unverified = false, replayUnverified = false;
     if (c.kind === "stock") {
-      const route = stockRoute(c, spot, x.marks);
-      h.checks.push(route.check); h.reason = route.reason; unverified = !route.verified;
+      const route = stockRoute(c, spot, x.marks, RULES, {token: fitWin.slice(-TEST - 1), marks: x.priorMarks});
+      h.checks.push(route.check, route.priorCheck); h.reason = route.reason; unverified = !route.verified; replayUnverified = !route.replayVerified;
       if (route.verified) { h.kind = "direct"; h.stock = route.stock; }
       const earnings = earningsInside(ctx.markets.find(k => k.symbol === m.symbol), ctx.now);
       if (earnings) h.flags.push({level: "warn", text: `${m.symbol} reports earnings on ${earnings}, inside the next ${TEST} days. The price can gap.`});
@@ -221,10 +226,11 @@ async function analyze(row, ctx) {
     // A stock perp and its token trade on different venues and hours. The gap measured on the held-out
     // days stays in today's risk figures (crypto contracts keep the "basis not measured" note). The
     // replay leg does not get it: a decision at the fit end must not use the held-out days.
-    const basis = h.stock && x.marks ? trackingShare(r.spot, r.hedge) : null;
+    // It is measured at the unrounded size (full): the share lost to lot rounding is counted separately.
+    const basis = h.stock && x.marks && qty > 0 ? trackingShare(r.spot, r.hedge.map(v => v * full / qty)) : null;
     if (basis != null) h.stock.basis = basis;
     h.direct = {market: m,
-      replay: {instrument: m.symbol, unverified, beta: 1, r2: 1, qty, full, notional: r.notionals[0], notionals: r.notionals, path: r.hedge, fee: m.fee, book: x.replayBook,
+      replay: {instrument: m.symbol, unverified: replayUnverified, beta: 1, r2: 1, qty, full, notional: r.notionals[0], notionals: r.notionals, path: r.hedge, fee: m.fee, book: x.replayBook,
         funding: x.funding, dailyRate: x.prior?.rate ?? 0, source: x.marks ? "Phoenix marks" : "CoinGecko spot"},
       today: {instrument: m.symbol, unverified, beta: 1, r2: 1, qty, full, notional: qty * (todayMark || price * m.multiplier), fee: m.fee, book: x.todayBook, basis,
         dailyRate: x.recent?.rate ?? 0, annual: x.recent?.annual ?? null, fundingHours: x.recent?.hours ?? 0}};
