@@ -1,7 +1,7 @@
 import {createServer} from "node:http";
 import {readFile} from "node:fs/promises";
 import {report} from "./data.js";
-const files=new Map([["/",["public/index.html","text/html"]],["/demo",["public/demo.html","text/html"]],["/app.js",["public/app.js","text/javascript"]],["/style.css",["public/style.css","text/css"]],["/risk.js",["risk.js","text/javascript"]]]);
+const files=new Map([["/",["public/index.html","text/html"]],["/demo",["public/demo.html","text/html"]],["/app.js",["public/app.js","text/javascript"]],["/wallet.js",["public/wallet.js","text/javascript"]],["/style.css",["public/style.css","text/css"]],["/risk.js",["risk.js","text/javascript"]]]);
 const b58="123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 function address(s) {
   if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(s)) return false;
@@ -14,7 +14,7 @@ let budget=30, since=Date.now(), inflight=0;
 createServer(async (req,res) => {
   res.setHeader("X-Content-Type-Options","nosniff");
   res.setHeader("Referrer-Policy","no-referrer");
-  res.setHeader("Content-Security-Policy","default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
+  res.setHeader("Content-Security-Policy","default-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
   const send=(status,body,type="application/json")=>{
     res.writeHead(status,{"Content-Type":type+"; charset=utf-8","Cache-Control":"no-store"});res.end(body);
   };

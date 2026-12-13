@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {bookSteps, classify, closeGap, DAY, daily, dailyFunding, decide, earningsInside, fillableCoverage, FIT, fit, fitEndQuality, forwardCost, heldOut, holdingCounts, holdingName, impact, legCost, lotCoverage, multiplier, phoenixPositions,
-  priceOrder, proposal, proxyProblem, PUBLISH_LAG, quality, readSettings, replay, reportEnd, residual, roundLots, routeOf, RULES, settingsSearch, settledEnd, SOL_MINT, split, STEPS, stockRoute, stockTicker, stockTracks, strategies, TEST, THRESHOLDS, walkForward} from "../risk.js";
+  priceOrder, proposal, proxyProblem, PUBLISH_LAG, quality, readSettings, replay, reportEnd, residual, roundLots, routeOf, RULES, settingsSearch, settledEnd, SOL_MINT, split, STEPS, stockRoute, stockTicker, stockTracks, strategies, TEST, THRESHOLDS, trackingShare, walkForward} from "../risk.js";
 
 const JUP_MINT = "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN";
 const market = (symbol, coin, extra = {}) => ({symbol, marketStatus: "active", baseLotsDecimals: 2, takerFee: 0.00035,
@@ -711,4 +711,31 @@ test("stock earnings: a date inside the hedge window is reported", () => {
   assert.equal(earningsInside(SOL, now), null);
   assert.equal(earningsInside(equity("X", {earningsDatesV2: [{date: "2026-12-27"}]}), now), "2026-12-27", "day 14 is inside");
   assert.equal(earningsInside(equity("X", {earningsDatesV2: [{date: "2026-12-28"}]}), now), null);
+});
+
+test("stock basis: a stock hedge keeps the tracking gap measured on the held-out days as risk", () => {
+  // Without a measured gap a direct hedge behaves as before.
+  assert.equal(residual(100, "direct", 1, 1), 0);
+  assert.equal(residual(100, "direct", 1, 0.5), 50);
+  // With a measured gap of 8% of the unhedged daily swing, a full hedge leaves 8% of the risk.
+  assert.ok(Math.abs(residual(100, "direct", 1, 1, 0.08) - 8) < 1e-9);
+  assert.ok(Math.abs(residual(100, "direct", 1, 0.5, 0.08) - 100 * Math.sqrt(0.25 + 0.04 ** 2)) < 1e-9);
+  assert.equal(residual(100, "direct", 1, 0, 0.08), 100);
+  // trackingShare: daily swing of holding plus hedge over the daily swing of the holding alone.
+  const spot = [0, 100, -50, 80, 20], perfect = spot.map(v => -v), loose = [0, -90, 60, -75, -30];
+  assert.equal(trackingShare(spot, perfect), 0);
+  const swing = p => Math.sqrt(p.slice(1).map((v, i) => (v - p[i]) ** 2).reduce((a, b) => a + b, 0) / (p.length - 1));
+  assert.ok(Math.abs(trackingShare(spot, loose) - swing(spot.map((v, i) => v + loose[i])) / swing(spot)) < 1e-12);
+  assert.equal(trackingShare([0, 0, 0], [0, 1, 2]), null, "a flat holding gives no ratio");
+  assert.equal(trackingShare(spot, null), null);
+  // decide and proposal use the gap: risk left is no longer zero, and the basis note no longer applies.
+  const h = holding({kind: "direct", r2: 1});
+  h.direct.today.basis = 0.08;
+  const d = decide(h, 1);
+  assert.ok(Math.abs(d.options.direct.left - 0.08 * d.options.direct.risk) < 1e-9);
+  const p = proposal([h], 1, RULES, BOOKS, {ok: true, status: "example", positions: {}, orders: {}});
+  assert.equal(p.rows[0].basisUnmeasured, false);
+  assert.ok(p.rows[0].riskLeft > 0.07 * p.rows[0].riskBefore);
+  const plain = proposal([holding({kind: "direct", r2: 1})], 1, RULES, BOOKS, {ok: true, status: "example", positions: {}, orders: {}});
+  assert.equal(plain.rows[0].basisUnmeasured, true);
 });

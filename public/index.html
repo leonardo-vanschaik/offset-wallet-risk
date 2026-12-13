@@ -3,10 +3,10 @@
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark light"><title>Offset | Wallet risk</title><link rel="stylesheet" href="/style.css"><script src="/app.js" type="module"></script></head>
 <body>
 <header><a class="brand" href="/" aria-label="Offset wallet risk home"><i></i>Offset</a><span class="divider">/</span><span class="crumb">Wallet risk</span>
-<nav><a href="https://offset-perps-production.up.railway.app/">Back to Offset</a><a href="#method">Method</a><button type="button" id="theme" class="ghost" aria-pressed="false">Light theme</button></nav></header>
+<nav><a href="https://offset.scanna.xyz/">Back to Offset</a><a href="#method">Method</a><button type="button" id="theme" class="ghost" aria-pressed="false">Light theme</button></nav></header>
 <main>
 <section class="intro"><div><div class="eyebrow">SOLANA WALLET RISK</div><h1>What can I hedge?</h1><p>Each holding is identified by mint. See which have a verified Phoenix market, which have only a SOL or BTC proxy, and which cannot be assessed. Then see how each choice did on days the model never saw.</p></div>
-<form id="scan" novalidate><label for="wallet">Solana wallet</label><div class="field"><input id="wallet" name="wallet" autocomplete="off" spellcheck="false" placeholder="Paste a public address"><button>Analyze</button></div><p id="formError" class="error" role="alert" hidden></p><button class="link" type="button" id="example">Use the illustrative example</button></form></section>
+<form id="scan" novalidate><label for="wallet">Solana wallet</label><div class="field"><input id="wallet" name="wallet" autocomplete="off" spellcheck="false" placeholder="Paste a public address"><button>Analyze</button></div><p id="formError" class="error" role="alert" hidden></p><div class="connect"><button type="button" id="connect" class="ghost">Connect wallet</button><a id="solflareLink" href="https://solflare.com/" hidden>Open in Solflare</a><span id="connected" class="sub" role="status">Optional. Read only: the page learns your public address. Nothing is signed.</span></div><div id="walletList" class="wallet-list" hidden></div><button class="link" type="button" id="example">Use the illustrative example</button></form></section>
 <p id="status" role="status">Loading portfolio data...</p>
 <p id="banner" class="banner" hidden></p>
 

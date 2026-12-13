@@ -1,6 +1,6 @@
 import {readFile} from "node:fs/promises";
 import {split, bookSteps, classify, closeGap, earningsInside, proxyProblem, roundLots, RULES, STABLE, DAY, dailyFunding, daily, FIT, fit, HISTORY, phoenixPositions, pickProxy, quality, REF_COINS, REFS,
-  replay, reportEnd, settledEnd, SOL_MINT, stockRoute, stockTicker, TEST, walkForward, WSOL_MINT} from "./risk.js";
+  replay, reportEnd, settledEnd, SOL_MINT, stockRoute, stockTicker, TEST, trackingShare, walkForward, WSOL_MINT} from "./risk.js";
 
 // Illustrative quantities only. Every row is identified by mint, like a wallet row.
 export const EXAMPLE = [
@@ -218,10 +218,15 @@ async function analyze(row, ctx) {
     const hedgePx = x.marks || spot.map(v => v * m.multiplier);
     if (!x.marks) h.flags.push({level: "warn", text: `Phoenix ${m.symbol} daily marks missing in the test window. Hedge leg uses CoinGecko spot, so basis is not measured.`});
     const r = replay(spot, hedgePx, row.units, qty);
+    // A stock perp and its token trade on different venues and hours. The gap measured on the held-out
+    // days stays in today's risk figures (crypto contracts keep the "basis not measured" note). The
+    // replay leg does not get it: a decision at the fit end must not use the held-out days.
+    const basis = h.stock && x.marks ? trackingShare(r.spot, r.hedge) : null;
+    if (basis != null) h.stock.basis = basis;
     h.direct = {market: m,
       replay: {instrument: m.symbol, unverified, beta: 1, r2: 1, qty, full, notional: r.notionals[0], notionals: r.notionals, path: r.hedge, fee: m.fee, book: x.replayBook,
         funding: x.funding, dailyRate: x.prior?.rate ?? 0, source: x.marks ? "Phoenix marks" : "CoinGecko spot"},
-      today: {instrument: m.symbol, unverified, beta: 1, r2: 1, qty, full, notional: qty * (todayMark || price * m.multiplier), fee: m.fee, book: x.todayBook,
+      today: {instrument: m.symbol, unverified, beta: 1, r2: 1, qty, full, notional: qty * (todayMark || price * m.multiplier), fee: m.fee, book: x.todayBook, basis,
         dailyRate: x.recent?.rate ?? 0, annual: x.recent?.annual ?? null, fundingHours: x.recent?.hours ?? 0}};
     fundingFlags(h, m.symbol, x);
     if (qty > m.maxContracts) h.flags.push({level: "warn", text: `Size exceeds the first Phoenix leverage tier (${m.maxContracts} ${m.symbol}).`});

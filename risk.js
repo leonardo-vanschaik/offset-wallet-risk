@@ -355,6 +355,16 @@ export function replay(spot, hedge, units, qty) {
   };
 }
 
+// Tracking gap of a full hedge on the held-out days: the daily swing (root mean square of daily dollar
+// changes) of holding plus hedge, over the daily swing of the holding alone. spot and hedge are the
+// dollar paths from replay. 0 is a perfect hedge. null when it cannot be measured.
+export function trackingShare(spot, hedge) {
+  if (!Array.isArray(spot) || !Array.isArray(hedge) || spot.length !== hedge.length || spot.length < 2) return null;
+  const swing = p => rms(p.slice(1).map((v, i) => v - p[i]));
+  const base = swing(spot), both = swing(spot.map((v, i) => v + hedge[i]));
+  return base > 0 && Number.isFinite(both) ? both / base : null;
+}
+
 // Trading and funding cost of one replayed hedge leg at coverage c (0 to 1). Positive numbers are costs.
 // leg: {fee, book:{entry,exit}, notionals:[TEST + 1 daily values at full coverage], funding:{perDay}}.
 export function legCost(leg, c) {
@@ -422,8 +432,10 @@ export function forwardCost(leg, c) {
 
 // One-sigma price risk over TEST days left after hedging fraction c.
 // A direct hedge scales risk by (1 - c). A proxy leaves sigma * sqrt(1 - R2 * (2c - c^2)).
-export function residual(risk, kind, r2, c) {
-  if (kind === "direct") return risk * Math.abs(1 - c);
+// basis is the measured tracking gap of a direct hedge (see trackingShare), 0 when it is not measured:
+// the hedged share c then keeps basis times its risk, added in quadrature to the unhedged share.
+export function residual(risk, kind, r2, c, basis = 0) {
+  if (kind === "direct") return risk * Math.sqrt((1 - c) ** 2 + (c * basis) ** 2);
   return risk * Math.sqrt(Math.max(0, 1 - r2 * (2 * c - c * c)));
 }
 
@@ -485,7 +497,7 @@ export function decide(h, c, rules = RULES, at = "today") {
     }
     // Lot rounding can make the placed short smaller than coverage c of the holding.
     const coverage = lotCoverage(leg);
-    const left = residual(risk, kind, leg.r2 ?? 1, c * coverage), removed = risk - left;
+    const left = residual(risk, kind, leg.r2 ?? 1, c * coverage, leg.basis ?? 0), removed = risk - left;
     if (cost.fillable && cost.total > rules.maxCostShare * removed)
       why.push(`expected ${TEST}-day cost ${usd(cost.total)} is ${removed > 0 ? Math.round(cost.total / removed * 100) : "over 100"}% of the ${usd(removed)} risk it removes (limit ${Math.round(rules.maxCostShare * 100)}%)`);
     options[kind] = {ok: why.length === 0, why, cost, risk, left, removed, coverage, score: removed - cost.total / rules.maxCostShare};
@@ -592,7 +604,7 @@ export function proposal(holdings, c, rules = RULES, books = {}, phoenix = null)
     if (!groups.has(leg.instrument)) groups.set(leg.instrument, {legs: [], rate: leg.dailyRate ?? 0});
     // full is the unrounded size of the holding, so the share lost to lot rounding counts as risk left.
     const full = leg.full > 0 ? leg.full : leg.qty;
-    groups.get(leg.instrument).legs.push({symbol: holdingName(h), index: holdings.indexOf(h), kind: choice, qty: c * full, full, beta, r2: choice === "direct" ? 1 : leg.r2, usd, exposure: beta * usd, risk});
+    groups.get(leg.instrument).legs.push({symbol: holdingName(h), index: holdings.indexOf(h), kind: choice, qty: c * full, full, beta, r2: choice === "direct" ? 1 : leg.r2, basis: choice === "direct" ? leg.basis ?? null : null, usd, exposure: beta * usd, risk});
   }
   if (known) for (const sym of Object.keys(phoenix.positions || {})) if (!groups.has(sym)) groups.set(sym, {legs: [], rate: 0});
   const rows = [...groups].map(([symbol, g]) => {
@@ -653,7 +665,7 @@ export function proposal(holdings, c, rules = RULES, books = {}, phoenix = null)
     // Risk left if the market holds a short of `short` contract units, shared pro rata over the legs.
     const riskAt = short => {
       const k = full > 0 ? short / full : 0;
-      return g.legs.reduce((a, l) => a + residual(l.risk, l.kind, l.r2, k), 0);
+      return g.legs.reduce((a, l) => a + residual(l.risk, l.kind, l.r2, k, l.basis ?? 0), 0);
     };
     const short = result == null ? null : Math.max(0, -result);
     const matched = unrelated || short == null ? null : short * mid;
@@ -664,7 +676,7 @@ export function proposal(holdings, c, rules = RULES, books = {}, phoenix = null)
       matched, left: matched == null ? null : exposure - matched, cover,
       riskBefore: unrelated ? null : g.legs.reduce((a, l) => a + l.risk, 0), riskLeft,
       targetMatched: unrelated ? null : target * mid, targetRiskLeft: unrelated ? null : riskAt(target),
-      basisUnmeasured: g.legs.some(l => l.kind === "direct"),
+      basisUnmeasured: g.legs.some(l => l.kind === "direct" && l.basis == null),
       open: known ? phoenix.orders?.[symbol] || null : null};
   });
   // Total for the combined order across markets. With any order the book cannot fill there is no grand total.

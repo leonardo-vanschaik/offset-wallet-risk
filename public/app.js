@@ -1,3 +1,4 @@
+import {connect as connectWallet, disconnect as disconnectWallet, isPhone, listen, phoenixMarketLink, shortAddress, solflareBrowseLink} from "/wallet.js";
 import {decide, fillableCoverage, heldOut, holdingCounts, holdingName, lotCoverage, proposal, readSettings, routeOf, RULES, settingsSearch, strategies, TEST} from "/risk.js";
 const $ = id => document.getElementById(id);
 const money = n => {
@@ -15,6 +16,8 @@ const pct = n => Number.isFinite(n) ? Math.round(n * 100) + "%" : "n/a";
 // Lot rounding note, shown only when rounding down visibly shrinks the short.
 const rounded = (share, full) => full < 0.995 ? "covers " + pct(share) + " of the holding after lot rounding" : "";
 const day = t => new Date(t).toISOString().slice(0, 10);
+// A link to an outside page where the holder can act. This app places no order.
+const outside = (href, text) => { const a = document.createElement("a"); a.href = href; a.textContent = text; a.target = "_blank"; a.rel = "noreferrer"; return a; };
 const node = (tag, text, cls) => { const n = document.createElement(tag); if (text != null) n.textContent = text; if (cls) n.className = cls; return n; };
 const CLASSES = {
   direct: {tag: "Direct", label: "Verified direct market"},
@@ -217,12 +220,15 @@ function drawProposal(p, c) {
     if (r.legs.length) parts.push("Sum of " + r.legs.map(l => l.symbol + " (" + (l.kind === "direct" ? "direct" : "proxy, beta " + l.beta.toFixed(2)) + ")").join(", ") + ": " + cut(r.want, r.lot) + " " + r.symbol + ", rounded down to whole lots of " + r.lot + " gives a target short of " + qty(r.target) +
       (r.cover > 0 && r.target < r.want * 0.995 ? ", which covers " + pct(r.cover) + " of the " + (r.legs.length === 1 ? "holding" : "holdings") + " after lot rounding" : "") + ".");
     if (r.note) parts.push(r.note);
+    // A stock perp and its token trade on different venues and hours: the measured gap counts as risk remaining.
+    const gaps = r.legs.filter(l => l.basis != null);
+    if (gaps.length) parts.push("Stock perp: on the held-out days the hedged position still moved " + gaps.map(l => (l.basis * 100).toFixed(1) + "%").join(", ") + " as much per day as the unhedged holding. This tracking gap counts as risk remaining.");
     if (o && o.fillable) parts.push("Open: " + (o.side === "sell" ? "sell " : "buy ") + qty(o.qty) + " at " + o.bps.toFixed(1) + " bps impact plus " + (o.fee * 100).toFixed(3) + "% taker fee: " + money(o.trade) + "." +
       (o.closeFillable ? " Close later (estimate on today's book): " + money(o.close) + "." : " Today's book cannot fill closing it later, so there is no total.") +
       " Funding over " + TEST + " days at today's rate: " + paid(o.funding ?? 0) + ".");
     else if (o && !o.noBook) parts.push("Today's book cannot fill " + qty(o.qty) + " " + r.symbol + ". The largest size it fills is " + qty(o.maxQty) + (o.maxTrade != null ? ", for " + money(o.maxTrade) + " in fee and impact to open." : "."));
     if (r.open && (r.open.sell || r.open.buy)) parts.push("Resting orders not netted: sell " + qty(r.open.sell) + ", buy " + qty(r.open.buy) + ". They can change the position.");
-    item.append(document.createTextNode(parts.join(" ")));
+    item.append(document.createTextNode(parts.join(" ") + " "), outside(phoenixMarketLink(r.symbol), "Open the " + r.symbol + " market on Phoenix"), document.createTextNode(". Offset places no order."));
     notes.push(item);
     return tr;
   }));
@@ -457,6 +463,39 @@ $("scan").addEventListener("submit", e => {
   $("formError").hidden = true; load(v);
 });
 $("example").addEventListener("click", () => { $("wallet").value = ""; $("formError").hidden = true; load(""); });
+
+// Wallet connection, read only (see wallet.js): the page learns the public address and signs nothing.
+const IDLE = $("connected").textContent;
+let wallets = [], connected = null;
+const formError = text => { $("formError").textContent = text; $("formError").hidden = false; };
+listen(window, list => { wallets = list; if (list.length) $("solflareLink").hidden = true; });
+async function useWallet(w) {
+  $("walletList").hidden = true; $("formError").hidden = true;
+  try {
+    const address = await connectWallet(w);
+    connected = w; $("wallet").value = address; $("connect").textContent = "Disconnect";
+    $("connected").textContent = "Connected with " + w.name + ": " + shortAddress(address) + ". Read only. Nothing is signed.";
+    load(address);
+  } catch (e) { formError("The wallet did not connect" + (e?.message ? ": " + e.message : ".")); }
+}
+$("connect").addEventListener("click", () => {
+  if (connected) { disconnectWallet(connected); connected = null; $("connect").textContent = "Connect wallet"; $("connected").textContent = IDLE; return; }
+  if (!wallets.length) return formError("No Solana wallet found in this browser. Install Solflare or Phantom, or paste a public address.");
+  if (wallets.length === 1) return useWallet(wallets[0]);
+  $("walletList").replaceChildren(...wallets.map(w => {
+    const b = node("button", null, "ghost"); b.type = "button";
+    if (typeof w.icon === "string" && w.icon.startsWith("data:image/")) { const i = new Image(18, 18); i.alt = ""; i.src = w.icon; b.append(i); }
+    b.append(document.createTextNode(w.name)); b.addEventListener("click", () => useWallet(w));
+    return b;
+  }));
+  $("walletList").hidden = false;
+});
+// A phone browser has no wallet extension. Solflare can open this page in its own browser.
+if (isPhone(navigator.userAgent, navigator.maxTouchPoints) && !wallets.length) {
+  const a = $("solflareLink"); a.target = "_blank"; a.rel = "noreferrer"; a.hidden = false;
+  const set = () => { try { a.href = solflareBrowseLink(location.href); } catch {} };
+  set(); a.addEventListener("click", set);
+}
 for (const id of ["coverage", "limit"]) $(id).addEventListener("input", () => { changed = true; render(); if (report && settings().valid) saveUrl(); });
 new ResizeObserver(() => draw(...last)).observe($("plot"));
 addEventListener("resize", () => { draw(...last); markScroll(); });

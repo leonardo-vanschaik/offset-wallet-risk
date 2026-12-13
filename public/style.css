@@ -19,6 +19,7 @@ form{flex:0 1 380px}label{display:block;font-size:13px;color:var(--soft);margin:
 input,button{font:inherit;color:var(--text)}
 button{cursor:pointer;border:none;border-radius:7px;background:var(--mint);color:var(--ink);padding:9px 18px;font-weight:620;min-height:36px}
 button.link{background:none;color:var(--soft);padding:8px 0;font-size:13px;text-decoration:underline;min-height:32px}
+.connect{display:flex;flex-wrap:wrap;align-items:center;gap:8px 10px;margin-top:10px}.connect .sub{flex:1 1 180px;margin:0}.wallet-list{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}.wallet-list button{display:inline-flex;align-items:center;gap:6px}
 button.ghost{background:none;border:1px solid var(--line);color:var(--text);padding:6px 12px;font-weight:500;font-size:13px;min-height:32px}
 .error{color:var(--bad);font-size:13px;margin-top:6px}
 #status{font-size:13px;color:var(--soft);margin:10px 0 8px}
