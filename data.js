@@ -11,10 +11,11 @@ export const EXAMPLE = [
   {mint: "EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm", units: 10_000},      // WIF
   {mint: "HZ1JovNiVvGrGNiiYvEozEVgZ58xaU3RKwX8eACQBCt3", units: 50_000},      // PYTH
   {mint: "orcaEKTdK7LKz57vaAYr9QeNsVEPfiu6QeMU1kektZE", units: 45_000},       // ORCA
+  {mint: "XsDoVfqeBukxuZHWhdvWHBhgEHjGNst4MLodqsJHzoB", units: 20},           // TSLAx (tokenized Tesla share)
   {mint: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", units: 2000},        // USDC
   {mint: "52PYbGBTCZrCXJXavXwe254iuZup4JZ1UWgCCFK9Bv7m", units: 1000}         // unrecognized token seen in a public wallet
 ];
-export const MAX_ANALYZED = 12;
+export const MAX_ANALYZED = 20;
 // Exit check limits per report: sell quotes (Jupiter) and token fact lookups (two CoinGecko calls each).
 export const MAX_QUOTES = 20, MAX_FACTS = 8;
 const USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
@@ -47,22 +48,37 @@ async function cg(path) {
     await new Promise(r => setTimeout(r, Math.min(5, Number(res.headers.get("retry-after")) || attempt) * 1000));
   }
 }
-// Phoenix's public API limits bursts and answers HTTP 429 with Retry-After. Requests run two at a
-// time and honor Retry-After (capped at 5 seconds) for up to four attempts.
-let phxActive = 0;
-const phxWaiting = [];
+// A pacer: slot() resolves when the next request may start. `burst` requests start at once, later ones
+// at `rate` per second, first come first served.
+// slot.limited(hold, slow) reports a refusal by the server: no request starts for `hold` ms, and for
+// `slow` ms after now requests start one a second.
+export function pacer(rate, burst, clock = Date.now, sleep = ms => new Promise(r => setTimeout(r, ms))) {
+  let tokens = burst, stamp = clock(), slowUntil = 0, queue = Promise.resolve();
+  const slot = () => queue = queue.then(async () => {
+    const r = clock() < slowUntil ? 1 : rate;
+    tokens = Math.min(burst, tokens + Math.max(0, clock() - stamp) / 1000 * r); stamp = Math.max(stamp, clock());
+    if (tokens < 1) { await sleep(Math.max(0, stamp - clock()) + (1 - tokens) / r * 1000); tokens = 1; stamp = clock(); }
+    tokens -= 1;
+  });
+  slot.limited = (hold, slow) => { tokens = 0; stamp = clock() + hold - 1000; slowUntil = clock() + slow; };
+  return slot;
+}
+// Phoenix's public API accepts a burst of about 20 requests and then about one a second, and answers
+// HTTP 429 with Retry-After 2 beyond that (measured on 13 Dec 2026). A cold report needs 3 requests per
+// market. Requests start in a burst of 10 and then 8 a second. After a 429 every request waits for
+// Retry-After (capped at 5 seconds) and then they go one a second for 10 seconds, so requests do not use
+// up their attempts against each other. A 429 or a server error is retried, up to six attempts.
+const phxSlot = pacer(8, 10);
 async function phx(path) {
-  if (phxActive >= 2) await new Promise(r => phxWaiting.push(r));
-  phxActive++;
-  try {
-    for (let attempt = 1; ; attempt++) {
-      const res = await fetch("https://perp-api.phoenix.trade" + path, {signal: AbortSignal.timeout(12_000), redirect: "error"});
-      if (res.ok) return res.json();
-      if (attempt >= 4 || (res.status !== 429 && res.status < 500)) throw Error("Phoenix data unavailable (HTTP " + res.status + ").");
-      const wait = Math.min(5, Number(res.headers.get("retry-after")) || attempt);
-      await new Promise(r => setTimeout(r, wait * 1000));
-    }
-  } finally { phxActive--; phxWaiting.shift()?.(); }
+  for (let attempt = 1; ; attempt++) {
+    await phxSlot();
+    const res = await fetch("https://perp-api.phoenix.trade" + path, {signal: AbortSignal.timeout(12_000), redirect: "error"});
+    if (res.ok) return res.json();
+    if (attempt >= 6 || (res.status !== 429 && res.status < 500)) throw Error("Phoenix data unavailable (HTTP " + res.status + ").");
+    const wait = Math.min(5, Number(res.headers.get("retry-after")) || attempt) * 1000;
+    if (res.status === 429) phxSlot.limited(wait, 10_000);
+    else await new Promise(r => setTimeout(r, wait));
+  }
 }
 const num = v => v === null || v === undefined || v === "" ? NaN : Number(v);
 
@@ -180,7 +196,7 @@ const tokenFacts = mint => cached("facts:" + mint, 3_600_000, async () => {
 
 const markets = () => cached("markets", 60_000, () => phx("/v1/view/exchange/markets"));
 const marks = () => cached("marks", 60_000, async () => new Map(((await phx("/v1/markets/stats/latest")).markets || []).map(m => [m.symbol, m.mark_price])));
-const book = sym => cached("book:" + sym, 30_000, () => phx("/v1/view/orderbook/" + encodeURIComponent(sym)));
+const book = sym => cached("book:" + sym, 45_000, () => phx("/v1/view/orderbook/" + encodeURIComponent(sym)));
 const funding = (sym, end) => cached("funding:" + sym + ":" + end, 600_000, async () =>
   (await phx(`/v1/funding/${encodeURIComponent(sym)}/rates?startTime=${end - 2 * TEST * DAY}&endTime=${Date.now()}`)).rates || []);
 // Existing Phoenix positions and resting orders of the wallet (public, no key; trader account index 0).
@@ -323,6 +339,8 @@ function fundingFlags(h, sym, x) {
 }
 
 async function loadReport(owner, now) {
+  // The wallet's Phoenix account is read from the start, beside the balances, so it adds no time at the end.
+  const state = owner ? traderState(owner).then(s => ({s}), e => ({e})) : null;
   const [{rows, count, totalUsd}, list, markMap, solRaw] = await Promise.all([
     owner ? readWallet(owner) : readExample(), markets(), marks(), rawChart("solana")]);
   if (!Array.isArray(list) || !list.length) throw Error("Phoenix directory unavailable.");
@@ -360,8 +378,9 @@ async function loadReport(owner, now) {
       books[sym] = {bids: b.bids, asks: b.asks, fee: m.takerFee, lot: 10 ** -(m.baseLotsDecimals ?? 0), lotDecimals: m.baseLotsDecimals ?? 0};
   }));
   // The wallet's existing Phoenix positions. A failed read is reported and nothing is netted.
+  const failed = e => ({ok: false, error: "Phoenix positions could not be read: " + e.message});
   const phoenix = owner
-    ? await traderState(owner).then(s => phoenixPositions(s, list, owner)).catch(e => ({ok: false, error: "Phoenix positions could not be read: " + e.message}))
+    ? await state.then(r => { if (r.e) return failed(r.e); try { return phoenixPositions(r.s, list, owner); } catch (e) { return failed(e); } })
     : {ok: true, status: "example", positions: {}, orders: {}};
   await exits;
   const sol = refs.SOL ? refs.SOL.slice(-TEST - 1) : [];
@@ -373,6 +392,17 @@ async function loadReport(owner, now) {
   return {source: owner ? "wallet" : "example", readAt: new Date().toISOString(), end,
     fit: {start: end - (TEST + FIT) * DAY, end: end - TEST * DAY}, test: {start: end - TEST * DAY, end}, today: {start: end - FIT * DAY, end},
     count, returned: rows.length, totalUsd, analyzed: analyzed.length, maxAnalyzed: MAX_ANALYZED, event, holdings, books, phoenix};
+}
+// Whether a report for this wallet (or the example) is in the cache, so serving it costs no upstream call.
+export const reportCached = owner => cache.get("report:" + (owner || "example"))?.until > Date.now();
+// A counter that allows `limit` calls per minute. Used by the server for reports that are not cached.
+export function minuteBudget(limit, clock = Date.now) {
+  let left = limit, since = clock();
+  return () => {
+    if (clock() - since >= 60_000) { since = clock(); left = limit; }
+    if (left <= 0) return false;
+    left--; return true;
+  };
 }
 export async function report(owner, now = Date.now()) {
   try {

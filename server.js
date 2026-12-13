@@ -1,6 +1,6 @@
 import {createServer} from "node:http";
 import {readFile} from "node:fs/promises";
-import {report} from "./data.js";
+import {minuteBudget, report, reportCached} from "./data.js";
 const files=new Map([["/",["public/index.html","text/html"]],["/demo",["public/demo.html","text/html"]],["/app.js",["public/app.js","text/javascript"]],["/wallet.js",["public/wallet.js","text/javascript"]],["/style.css",["public/style.css","text/css"]],["/risk.js",["risk.js","text/javascript"]]]);
 const b58="123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 function address(s) {
@@ -10,7 +10,11 @@ function address(s) {
   const bytes=n ? Math.ceil(n.toString(16).length/2) : 0;
   return s.match(/^1*/)[0].length+bytes===32;
 }
-let budget=30, since=Date.now(), inflight=0;
+// Wallet reports that are not in the cache, per minute. A cold report for 20 new coins uses up to about 60
+// CoinGecko calls, and the key allows 500 a minute. Cached reports and the example do not count (the example
+// is cached for 45 seconds and falls back to its snapshot).
+const takeBudget=minuteBudget(8);
+let inflight=0;
 createServer(async (req,res) => {
   res.setHeader("X-Content-Type-Options","nosniff");
   res.setHeader("Referrer-Policy","no-referrer");
@@ -35,9 +39,10 @@ createServer(async (req,res) => {
     if(url.pathname!=="/api/report") return send(404,"{}");
     const owner=url.searchParams.get("wallet");
     if(owner!==null && !address(owner)) return send(400,JSON.stringify({error:"Enter a valid Solana wallet address."}));
-    if(Date.now()-since>=60_000){since=Date.now();budget=30;}
-    if(budget<=0 || inflight>=5)return send(429,JSON.stringify({error:"Service is busy. Try again in one minute."}));
-    budget--;inflight++;
+    const busy=()=>send(429,JSON.stringify({error:"Service is busy. Try again in one minute."}));
+    if(inflight>=5) return busy();
+    if(owner!==null && !reportCached(owner) && !takeBudget()) return busy();
+    inflight++;
     try{return send(200,JSON.stringify(await report(owner)));}finally{inflight--;}
   }catch(e){return send(503,JSON.stringify({error:e.message}));}
 }).listen(Number(process.env.PORT||3373),"0.0.0.0");

@@ -482,6 +482,9 @@ $("scan").addEventListener("submit", e => {
   $("formError").hidden = true; load(v);
 });
 $("example").addEventListener("click", () => { $("wallet").value = ""; $("formError").hidden = true; load(""); });
+// A real public wallet for a first look: the sample wallet of the CoinGecko Builder Kit (tokenized stocks, SOL, imitation tokens).
+const SAMPLE_WALLET = "4gtnFprfzM2CRtRZeh8BuscNFTKvkvF4Cfzb1uneuAJs";
+$("sample").addEventListener("click", () => { $("wallet").value = SAMPLE_WALLET; $("formError").hidden = true; load(SAMPLE_WALLET); });
 
 // Wallet connection, read only (see wallet.js): the page learns the public address and signs nothing.
 const IDLE = $("connected").textContent;
